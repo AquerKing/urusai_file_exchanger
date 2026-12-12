@@ -4,8 +4,7 @@ use crate::{
     transport::tcp,
 };
 use std::{
-    io::{Read, Write},
-    net::{SocketAddrV4, TcpStream},
+    net::{SocketAddrV4, TcpListener, TcpStream},
     path::Path,
 };
 
@@ -74,16 +73,37 @@ pub fn send_batch(s: &mut TcpStream, paths: &[std::path::PathBuf]) -> Result<(),
     }
 }
 
-pub fn serve_connection(mut s: TcpStream, code: String) -> Result<(), String> {
-    let h = tcp::recv(&mut s)?;
+pub fn finish(s: &mut TcpStream) -> Result<(), String> {
+    tcp::send(s, Kind::Goodbye, 0, vec![])?;
+    let response = tcp::recv(s)?;
+    if response.kind == Kind::GoodbyeAck {
+        Ok(())
+    } else {
+        Err("Receiver did not acknowledge connection close".into())
+    }
+}
+
+pub fn read_request(s: &mut TcpStream) -> Result<String, String> {
+    let h = tcp::recv(s)?;
     if h.kind != Kind::Hello {
         return Err("Expected HELLO".into());
+    }
+    if h.payload.len() < 2 {
+        return Err("Malformed HELLO".into());
     }
     let mut cur = &h.payload[2..];
     let peer = getstr(&mut cur)?;
     if peer.is_empty() {
-        return tcp::send(&mut s, Kind::Reject, 0, b"Transfer code required".to_vec());
+        return Err("Transfer code required".into());
     }
+    Ok(peer)
+}
+
+pub fn reject_request(s: &mut TcpStream) -> Result<(), String> {
+    tcp::send(s, Kind::Reject, 0, b"Request rejected".to_vec())
+}
+
+pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
     tcp::send(&mut s, Kind::HelloAck, 0, vec![1, 0])?;
     loop {
         let f = tcp::recv(&mut s)?;
@@ -130,20 +150,74 @@ pub fn serve_connection(mut s: TcpStream, code: String) -> Result<(), String> {
     }
 }
 
-pub fn listen_loop(code: String) -> Result<(), String> {
-    let l = std::net::TcpListener::bind("0.0.0.0:8090").map_err(|e| e.to_string())?;
-    for stream in l.incoming() {
-        match stream {
-            Ok(s) => {
-                let c = code.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = serve_connection(s, c) {
-                        eprintln!("Peer: {e}");
-                    }
-                });
-            }
-            Err(e) => eprintln!("Accept: {e}"),
-        }
+pub fn serve_connection(mut s: TcpStream, _code: String) -> Result<(), String> {
+    read_request(&mut s)?;
+    accept_request(s)
+}
+
+pub fn bind_listener() -> Result<TcpListener, String> {
+    bind_listener_at("0.0.0.0:8090".parse().unwrap())
+}
+
+fn bind_listener_at(addr: SocketAddrV4) -> Result<TcpListener, String> {
+    TcpListener::bind(addr).map_err(|e| format!("Cannot listen on {addr}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accept_request, bind_listener_at, connect, finish, read_request, send_batch};
+    use std::{
+        fs,
+        net::{Ipv4Addr, SocketAddrV4, TcpListener},
+        path::PathBuf,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn listener_binding_reports_a_port_conflict() {
+        let listener = bind_listener_at("0.0.0.0:0".parse().unwrap()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, address.port());
+        assert!(bind_listener_at(addr).is_err());
     }
-    Ok(())
+
+    #[test]
+    fn local_file_transfer_completes_over_ephemeral_client_port() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let received_root = PathBuf::from("ufx_received");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file_name = format!("cli-test-{unique}.txt");
+        let received_file = received_root.join(&file_name);
+        let source_file = std::env::temp_dir().join(&file_name);
+        fs::write(&source_file, b"transfer regression test").unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert_eq!(read_request(&mut stream).unwrap(), "CLIENT1");
+            accept_request(stream)
+        });
+        let mut stream = connect(address, "CLIENT1").unwrap();
+        assert_ne!(stream.local_addr().unwrap().port(), address.port());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        send_batch(&mut stream, std::slice::from_ref(&source_file)).unwrap();
+        finish(&mut stream).unwrap();
+        server.join().unwrap().unwrap();
+
+        assert_eq!(
+            fs::read(&received_file).unwrap(),
+            b"transfer regression test"
+        );
+        fs::remove_file(received_file).unwrap();
+        let _ = fs::remove_dir(received_root);
+        fs::remove_file(source_file).unwrap();
+    }
 }
