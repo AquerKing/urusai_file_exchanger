@@ -1,8 +1,9 @@
 use clap::{ArgAction, Parser, ValueEnum};
 use rand::Rng;
 use std::{
+    cell::RefCell,
     collections::HashSet,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     path::PathBuf,
     str::FromStr,
@@ -11,6 +12,7 @@ use std::{
 
 const PORT: u16 = 8090;
 const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const VISIBLE_FILES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
@@ -57,9 +59,220 @@ fn instant(addr: SocketAddrV4, code: String, paths: Vec<PathBuf>) -> Result<(), 
     if paths.is_empty() {
         return Err("--files is required".into());
     }
-    let mut s = crate::client::connect(addr, &code)?;
-    crate::client::send_batch(&mut s, &paths)?;
-    crate::client::finish(&mut s)
+    println!("Connecting to {addr} (transfer code: {code})...");
+    let mut s = crate::client::connect_with_approval(addr, &code, || {
+        println!("Waiting for receiver's approval...");
+    })?;
+    println!("Receiver approved. Preparing files...");
+    let progress = RefCell::new(BatchProgress::new());
+    let result = crate::client::send_batch_with_progress(
+        &mut s,
+        &paths,
+        |event| progress.borrow_mut().update(event),
+        || {
+            progress.borrow_mut().finish();
+            println!("Waiting for receiver to verify files...");
+        },
+    );
+    progress.borrow_mut().finish();
+    result?;
+    println!("Closing connection...");
+    crate::client::finish(&mut s)?;
+    println!("Transfer complete.");
+    Ok(())
+}
+
+struct BatchProgress {
+    files: Vec<FileProgress>,
+    current: usize,
+    last_update: Instant,
+    terminal: bool,
+    active: bool,
+}
+
+struct FileProgress {
+    name: String,
+    size: u64,
+    sent: u64,
+    started: Option<Instant>,
+    complete: bool,
+}
+
+impl BatchProgress {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            current: 0,
+            last_update: Instant::now(),
+            terminal: io::stdout().is_terminal(),
+            active: false,
+        }
+    }
+
+    fn update(&mut self, event: crate::client::TransferProgress) {
+        use crate::client::TransferProgress;
+        match event {
+            TransferProgress::Started(files) => {
+                let total: u64 = files.iter().map(|(_, size)| size).sum();
+                println!(
+                    "Sending {} item(s), {} total",
+                    files.len(),
+                    display_bytes(total as f64)
+                );
+                self.files = files
+                    .into_iter()
+                    .map(|(name, size)| FileProgress {
+                        name,
+                        size,
+                        sent: 0,
+                        started: None,
+                        complete: false,
+                    })
+                    .collect();
+                self.active = true;
+                if self.terminal {
+                    print!("\x1b[?25l");
+                    for _ in 0..self.height() {
+                        println!();
+                    }
+                    self.render();
+                }
+            }
+            TransferProgress::Advanced { index, bytes } => {
+                let file = &mut self.files[index];
+                file.started.get_or_insert_with(Instant::now);
+                file.sent = bytes.min(file.size);
+                self.current = index;
+                if self.terminal && self.last_update.elapsed() >= Duration::from_millis(80) {
+                    self.render();
+                }
+            }
+            TransferProgress::Completed { index } => {
+                let file = &mut self.files[index];
+                file.sent = file.size;
+                file.complete = true;
+                self.current = index;
+                if self.terminal {
+                    self.render();
+                } else {
+                    println!("Done: {} ({})", file.name, display_bytes(file.size as f64));
+                }
+            }
+        }
+    }
+
+    fn height(&self) -> usize {
+        1 + self.files.len().min(VISIBLE_FILES)
+    }
+
+    fn window_start(&self) -> usize {
+        let visible = self.files.len().min(VISIBLE_FILES);
+        if visible == 0 {
+            0
+        } else {
+            (self.current + 1).saturating_sub(visible)
+        }
+    }
+
+    fn render(&mut self) {
+        self.last_update = Instant::now();
+        let visible = self.files.len().min(VISIBLE_FILES);
+        let start = self.window_start();
+        let completed = self.files.iter().filter(|file| file.complete).count();
+        print!(
+            "\x1b[{}A\r\x1b[2KFiles: {completed}/{} | Showing {}-{}",
+            self.height(),
+            self.files.len(),
+            if visible == 0 { 0 } else { start + 1 },
+            start + visible
+        );
+        for file in &self.files[start..start + visible] {
+            let ratio = if file.size == 0 {
+                f64::from(file.complete)
+            } else {
+                file.sent as f64 / file.size as f64
+            };
+            let filled = ((ratio * 12.0).round() as usize).min(12);
+            let name: String = file
+                .name
+                .chars()
+                .map(|ch| if ch.is_control() { '_' } else { ch })
+                .take(10)
+                .collect();
+            let speed = file.started.map_or(0.0, |time| {
+                file.sent as f64 / time.elapsed().as_secs_f64().max(0.001)
+            });
+            print!(
+                "\n\r\x1b[2K{:<10} [{}{}] {:>3}% {:>9} / {:<9} {:>10}/s",
+                name,
+                "=".repeat(filled),
+                " ".repeat(12 - filled),
+                (ratio * 100.0).round() as usize,
+                display_bytes(file.sent as f64),
+                display_bytes(file.size as f64),
+                display_bytes(speed)
+            );
+        }
+        println!();
+        let _ = io::stdout().flush();
+    }
+
+    fn finish(&mut self) {
+        if self.active {
+            if self.terminal {
+                self.render();
+                print!("\x1b[?25h");
+                let _ = io::stdout().flush();
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::{BatchProgress, FileProgress, VISIBLE_FILES};
+
+    #[test]
+    fn visible_file_window_tracks_current_file() {
+        let mut progress = BatchProgress::new();
+        progress.files = (0..8)
+            .map(|index| FileProgress {
+                name: index.to_string(),
+                size: 1,
+                sent: 0,
+                started: None,
+                complete: false,
+            })
+            .collect();
+        assert_eq!(progress.height(), VISIBLE_FILES + 1);
+        assert_eq!(progress.window_start(), 0);
+        progress.current = 5;
+        assert_eq!(progress.window_start(), 1);
+        progress.current = 7;
+        assert_eq!(progress.window_start(), 3);
+    }
+}
+
+impl Drop for BatchProgress {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn display_bytes(bytes: f64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", units[unit])
+    } else {
+        format!("{value:.1} {}", units[unit])
+    }
 }
 
 fn continuous(
@@ -239,6 +452,7 @@ fn receive(code: String) -> Result<(), String> {
             }
         };
         if accept {
+            println!("Approved {peer}. Receiving files...");
             match crate::client::accept_request(stream) {
                 Ok(()) => println!("Transfer completed"),
                 Err(error) => eprintln!("Transfer failed: {error}"),

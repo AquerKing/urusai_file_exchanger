@@ -28,10 +28,19 @@ fn getstr(c: &mut &[u8]) -> Result<String, String> {
 }
 
 pub fn connect(addr: SocketAddrV4, code: &str) -> Result<TcpStream, String> {
+    connect_with_approval(addr, code, || {})
+}
+
+pub fn connect_with_approval(
+    addr: SocketAddrV4,
+    code: &str,
+    waiting: impl FnOnce(),
+) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     let mut p = vec![1, 0];
     putstr(&mut p, code);
     tcp::send(&mut s, Kind::Hello, 1, p)?;
+    waiting();
     let f = tcp::recv(&mut s)?;
     if f.kind != Kind::HelloAck {
         return Err(String::from_utf8_lossy(&f.payload).into_owned());
@@ -40,7 +49,28 @@ pub fn connect(addr: SocketAddrV4, code: &str) -> Result<TcpStream, String> {
 }
 
 pub fn send_batch(s: &mut TcpStream, paths: &[std::path::PathBuf]) -> Result<(), String> {
+    send_batch_with_progress(s, paths, |_| {}, || {})
+}
+
+pub enum TransferProgress {
+    Started(Vec<(String, u64)>),
+    Advanced { index: usize, bytes: u64 },
+    Completed { index: usize },
+}
+
+pub fn send_batch_with_progress(
+    s: &mut TcpStream,
+    paths: &[std::path::PathBuf],
+    mut progress: impl FnMut(TransferProgress),
+    awaiting_result: impl FnOnce(),
+) -> Result<(), String> {
     let entries = reader::collect(paths)?;
+    progress(TransferProgress::Started(
+        entries
+            .iter()
+            .map(|(name, data)| (name.clone(), data.len() as u64))
+            .collect(),
+    ));
     tcp::send(
         s,
         Kind::Begin,
@@ -61,10 +91,24 @@ pub fn send_batch(s: &mut TcpStream, paths: &[std::path::PathBuf]) -> Result<(),
     for (n, (name, data)) in entries.iter().enumerate() {
         let mut p = Vec::new();
         putstr(&mut p, name);
+        let prefix = p.len();
         p.extend(data);
-        tcp::send(s, Kind::Data, n as u64 + 3, p)?
+        let mut written = 0usize;
+        tcp::send_with_progress(s, Kind::Data, n as u64 + 3, p, |chunk| {
+            let before = written.saturating_sub(prefix).min(data.len());
+            written += chunk;
+            let after = written.saturating_sub(prefix).min(data.len());
+            if after != before {
+                progress(TransferProgress::Advanced {
+                    index: n,
+                    bytes: after as u64,
+                });
+            }
+        })?;
+        progress(TransferProgress::Completed { index: n });
     }
     tcp::send(s, Kind::End, 0, vec![])?;
+    awaiting_result();
     let f = tcp::recv(s)?;
     if f.kind == Kind::Result {
         Ok(())
@@ -165,7 +209,10 @@ fn bind_listener_at(addr: SocketAddrV4) -> Result<TcpListener, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_request, bind_listener_at, connect, finish, read_request, send_batch};
+    use super::{
+        TransferProgress, accept_request, bind_listener_at, connect, finish, read_request,
+        send_batch_with_progress,
+    };
     use std::{
         fs,
         net::{Ipv4Addr, SocketAddrV4, TcpListener},
@@ -191,9 +238,13 @@ mod tests {
             .unwrap()
             .as_nanos();
         let file_name = format!("cli-test-{unique}.txt");
+        let second_name = format!("cli-test-{unique}-large.bin");
         let received_file = received_root.join(&file_name);
+        let received_second = received_root.join(&second_name);
         let source_file = std::env::temp_dir().join(&file_name);
+        let source_second = std::env::temp_dir().join(&second_name);
         fs::write(&source_file, b"transfer regression test").unwrap();
+        fs::write(&source_second, vec![42u8; 180_000]).unwrap();
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -208,16 +259,44 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        send_batch(&mut stream, std::slice::from_ref(&source_file)).unwrap();
+        let mut updates = Vec::new();
+        send_batch_with_progress(
+            &mut stream,
+            &[source_file.clone(), source_second.clone()],
+            |event| updates.push(event),
+            || {},
+        )
+        .unwrap();
         finish(&mut stream).unwrap();
         server.join().unwrap().unwrap();
+
+        assert!(
+            matches!(&updates[0], TransferProgress::Started(files) if files.len() == 2 && files[0].1 == 24 && files[1].1 == 180_000)
+        );
+        assert!(matches!(
+            updates.last(),
+            Some(TransferProgress::Completed { index: 1 })
+        ));
+        let large_updates: Vec<u64> = updates
+            .iter()
+            .filter_map(|event| match event {
+                TransferProgress::Advanced { index: 1, bytes } => Some(*bytes),
+                _ => None,
+            })
+            .collect();
+        assert!(large_updates.len() > 1);
+        assert!(large_updates.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(large_updates.last(), Some(&180_000));
 
         assert_eq!(
             fs::read(&received_file).unwrap(),
             b"transfer regression test"
         );
+        assert_eq!(fs::read(&received_second).unwrap(), vec![42u8; 180_000]);
         fs::remove_file(received_file).unwrap();
+        fs::remove_file(received_second).unwrap();
         let _ = fs::remove_dir(received_root);
         fs::remove_file(source_file).unwrap();
+        fs::remove_file(source_second).unwrap();
     }
 }

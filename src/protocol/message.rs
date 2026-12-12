@@ -2,6 +2,14 @@ use super::{Frame, Kind, MAX_FRAME};
 use std::io::{Read, Write};
 
 pub fn write<W: Write>(w: &mut W, f: &Frame) -> Result<(), String> {
+    write_with_progress(w, f, |_| {})
+}
+
+pub fn write_with_progress<W: Write>(
+    w: &mut W,
+    f: &Frame,
+    mut on_bytes: impl FnMut(usize),
+) -> Result<(), String> {
     if f.payload.len() > MAX_FRAME {
         return Err("Frame too large".into());
     }
@@ -9,8 +17,12 @@ pub fn write<W: Write>(w: &mut W, f: &Frame) -> Result<(), String> {
         .and_then(|_| w.write_all(&[1, f.kind as u8]))
         .and_then(|_| w.write_all(&f.id.to_be_bytes()))
         .and_then(|_| w.write_all(&(f.payload.len() as u32).to_be_bytes()))
-        .and_then(|_| w.write_all(&f.payload))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    for chunk in f.payload.chunks(64 * 1024) {
+        w.write_all(chunk).map_err(|e| e.to_string())?;
+        on_bytes(chunk.len());
+    }
+    Ok(())
 }
 
 pub fn read<R: Read>(r: &mut R) -> Result<Frame, String> {
