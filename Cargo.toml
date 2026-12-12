@@ -3,4 +3,13 @@ name = "urusai_file_exchanger"
 version = "0.1.0"
 edition = "2024"
 
+default-run = "ufx"
+
+[[bin]]
+name = "ufx"
+path = "src/main.rs"
+
 [dependencies]
+clap = { version = "4.5", features = ["derive"] }
+rand = "0.8"
+shlex = "1.3"
