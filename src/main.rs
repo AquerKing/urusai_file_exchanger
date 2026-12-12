@@ -1,4 +1,9 @@
 mod cli;
+mod client;
+mod protocol;
+mod server;
+mod transfer;
+mod transport;
 
 fn main() {
     if let Err(error) = cli::run() {
