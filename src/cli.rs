@@ -34,16 +34,19 @@ struct Args {
     name: Option<String>,
     #[arg(long)]
     receive: bool,
+    #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
 }
 
 pub fn run() -> Result<(), String> {
     let a = Args::parse();
     let code = a.name.unwrap_or_else(generate_code);
+    let port = a.port.unwrap_or(PORT);
     if a.receive {
         if a.mode != Mode::Default {
             return Err("--receive is only available in default mode".into());
         }
-        return receive(code);
+        return receive(code, port);
     }
     match a.mode {
         Mode::Default => instant(
@@ -51,7 +54,7 @@ pub fn run() -> Result<(), String> {
             code,
             a.files,
         ),
-        Mode::Continuous => continuous(a.target, code, a.files),
+        Mode::Continuous => continuous(a.target, code, a.files, port),
     }
 }
 
@@ -279,37 +282,155 @@ fn continuous(
     target: Option<SocketAddrV4>,
     code: String,
     files: Vec<PathBuf>,
+    port: u16,
 ) -> Result<(), String> {
-    let c = code.clone();
-    let listener = crate::server::bind_listener()?;
+    use crate::session::{Direction, Event, Session};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let (tx, rx) = mpsc::channel();
+    let listener = crate::server::bind_listener(port)?;
+    let claimed = std::sync::Arc::new(AtomicBool::new(false));
+    let claim = claimed.clone();
+    let listener_tx = tx.clone();
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             match incoming {
-                Ok(stream) => {
-                    let code = c.clone();
+                Ok(mut stream) => {
+                    let tx = listener_tx.clone();
+                    let reject_tx = listener_tx.clone();
+                    let claim = claim.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = crate::client::serve_connection(stream, code) {
-                            eprintln!("Peer: {e}");
+                        if claim.swap(true, Ordering::AcqRel) {
+                            if crate::client::read_request(&mut stream).is_ok() {
+                                let _ = crate::client::reject_request(&mut stream);
+                            }
+                            return;
+                        }
+                        match crate::session::accept(stream, tx) {
+                            Ok(session) => {
+                                let _ = reject_tx.send(Event::Connected(session));
+                            }
+                            Err(e) => {
+                                claim.store(false, Ordering::Release);
+                                let _ = reject_tx.send(Event::Notice(format!(
+                                    "Incoming connection rejected: {e}"
+                                )));
+                            }
                         }
                     });
                 }
-                Err(e) => eprintln!("Accept: {e}"),
+                Err(e) => {
+                    let _ = listener_tx.send(Event::Notice(format!("Listener error: {e}")));
+                }
             }
         }
     });
-    let mut q = Queue::new(files);
-    let mut stream = None;
+    let sessions =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<Session>>::new()));
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(Queue::new(files)));
+    let rs = sessions.clone();
+    let rq = queue.clone();
+    let prompt = code.clone();
+    std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            match event {
+                Event::Connected(s) => {
+                    rs.lock().unwrap().push(s);
+                }
+                Event::Closed(id) => rs.lock().unwrap().retain(|s| s.id != id),
+                Event::Notice(text) => {
+                    print!("\r\x1b[2K{text}\n{prompt}> ");
+                    let _ = io::stdout().flush();
+                }
+                Event::Started(direction, files) => {
+                    let label = if direction == Direction::Receiving {
+                        "Files receiving..."
+                    } else {
+                        "Files sending..."
+                    };
+                    print!(
+                        "\r\x1b[2K{label}\nFiles: 0/{} | Showing 1-{}\n{prompt}> ",
+                        files.len(),
+                        files.len().min(VISIBLE_FILES)
+                    );
+                    let _ = io::stdout().flush();
+                }
+                Event::BatchProgress(direction, index, name, bytes, size) => {
+                    let sent = bytes.min(size);
+                    let ratio = if size == 0 {
+                        1.0
+                    } else {
+                        sent as f64 / size as f64
+                    };
+                    let filled = ((ratio * 12.0).round() as usize).min(12);
+                    let elapsed = 0.001f64;
+                    let speed = sent as f64 / elapsed;
+                    let short = std::path::Path::new(&name)
+                        .file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or(&name);
+                    let short: String = short.chars().take(10).collect();
+                    let direction = if direction == Direction::Receiving {
+                        "Receiving"
+                    } else {
+                        "Sending"
+                    };
+                    let bar = format!("{}{}", "=".repeat(filled), " ".repeat(12 - filled));
+                    let percent = (ratio * 100.0).round() as usize;
+                    let mut line = String::new();
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        line,
+                        "{direction} {short:<10} [{bar}] {percent:>3}% {:>9} / {:<9} {:>10}/s",
+                        display_bytes(sent as f64),
+                        display_bytes(size as f64),
+                        display_bytes(speed)
+                    );
+                    let _ = index;
+                    print!("\r\x1b[2K{line}\n");
+                    let _ = io::stdout().flush();
+                }
+                Event::Completed(direction, index) => {
+                    let direction = if direction == Direction::Sending {
+                        "Sending"
+                    } else {
+                        "Receiving"
+                    };
+                    print!(
+                        "\r\x1b[2K{direction} file {} complete\n{prompt}> ",
+                        index + 1
+                    );
+                    let _ = io::stdout().flush();
+                }
+                Event::TransferDone(paths, result) => {
+                    if result.is_ok() {
+                        for p in paths {
+                            rq.lock().unwrap().untrack(std::iter::once(p));
+                        }
+                        print!("\r\x1b[2KTransfer complete\n{prompt}> ");
+                        let _ = io::stdout().flush();
+                    } else {
+                        print!("\r\x1b[2KTransfer failed, queue retained\n{prompt}> ");
+                        let _ = io::stdout().flush();
+                    }
+                }
+            }
+        }
+    });
     if let Some(addr) = target {
-        for n in 1..=5 {
+        for attempt in 1..=5 {
             match crate::client::connect(addr, &code) {
-                Ok(s) => {
-                    stream = Some(s);
-                    println!("Connected to {addr}");
+                Ok(stream) => {
+                    claimed.store(true, Ordering::Release);
+                    let s = Session::start(stream, tx.clone())?;
+                    let _ = tx.send(Event::Connected(s));
                     break;
                 }
                 Err(e) => {
-                    println!("Attempt {n}/5: {e}");
-                    std::thread::sleep(Duration::from_secs(1))
+                    println!("Connection attempt {attempt}/5: {e}");
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
         }
@@ -318,73 +439,79 @@ fn continuous(
     loop {
         print!("{code}> ");
         io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut line = String::new();
+        let mut input = String::new();
         if stdin
             .lock()
-            .read_line(&mut line)
+            .read_line(&mut input)
             .map_err(|e| e.to_string())?
             == 0
         {
             return Ok(());
         }
-        let Some(w) = shlex::split(line.trim()) else {
+        let Some(words) = shlex::split(input.trim()) else {
             println!("Invalid quoting");
             continue;
         };
-        if w.is_empty() {
+        if words.is_empty() {
             continue;
         }
-        match w[0].as_str() {
-            "connect" if w.len() == 2 => {
-                match parse_target(&w[1]).and_then(|a| crate::client::connect(a, &code)) {
-                    Ok(s) => {
-                        stream = Some(s);
-                        println!("Connected")
-                    }
+        match words[0].as_str() {
+            "connect" if words.len() == 2 => {
+                match parse_target(&words[1]).and_then(|a| crate::client::connect(a, &code)) {
+                    Ok(stream) => match Session::start(stream, tx.clone()) {
+                        Ok(s) => {
+                            let _ = tx.send(Event::Connected(s));
+                            println!("Connected")
+                        }
+                        Err(e) => println!("Connect failed: {e}"),
+                    },
                     Err(e) => println!("Connect failed: {e}"),
                 }
             }
-            "track" if w.len() > 1 => println!(
+            "track" if words.len() > 1 => println!(
                 "Added {} path(s)",
-                q.track(w[1..].iter().map(PathBuf::from))
+                queue
+                    .lock()
+                    .unwrap()
+                    .track(words[1..].iter().map(PathBuf::from))
             ),
-            "untrack" if w.len() > 1 => println!(
+            "untrack" if words.len() > 1 => println!(
                 "Removed {} path(s)",
-                q.untrack(w[1..].iter().map(PathBuf::from))
+                queue
+                    .lock()
+                    .unwrap()
+                    .untrack(words[1..].iter().map(PathBuf::from))
             ),
             "transfer" => {
-                if let Some(s) = stream.as_mut() {
-                    match crate::client::send_batch(s, &q.paths) {
-                        Ok(()) => {
-                            q.clear();
-                            println!("Transfer complete")
-                        }
-                        Err(e) => {
-                            println!("Transfer failed: {e}");
-                            stream = None
-                        }
+                let s = sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|s| !s.is_closed() && !s.is_sending())
+                    .cloned();
+                if let Some(s) = s {
+                    if let Err(e) = s.transfer(queue.lock().unwrap().paths.clone()) {
+                        println!("Transfer failed: {e}")
                     }
                 } else {
-                    println!("Not connected")
+                    println!("No connected peer available")
                 }
             }
-            "status" => println!(
-                "Code: {code}\nStatus: {}\nQueued: {}",
-                if stream.is_some() {
-                    "Ready"
-                } else {
-                    "Not connected"
-                },
-                q.paths.len()
-            ),
+            "status" => {
+                let ss = sessions.lock().unwrap();
+                println!(
+                    "Code: {code}\nStatus: {}\nQueued: {}",
+                    if ss.iter().any(|s| !s.is_closed()) {
+                        "Ready"
+                    } else {
+                        "Not connected"
+                    },
+                    queue.lock().unwrap().paths.len()
+                )
+            }
             "exit" => {
-                if let Some(mut s) = stream {
-                    let _ = crate::transport::tcp::send(
-                        &mut s,
-                        crate::protocol::Kind::Goodbye,
-                        0,
-                        vec![],
-                    );
+                for s in sessions.lock().unwrap().iter() {
+                    s.close()
                 }
                 return Ok(());
             }
@@ -394,10 +521,9 @@ fn continuous(
         }
     }
 }
-
-fn receive(code: String) -> Result<(), String> {
-    let listener = crate::server::bind_listener()?;
-    println!("Listening on 0.0.0.0:8090 with transfer code {code}");
+fn receive(code: String, port: u16) -> Result<(), String> {
+    let listener = crate::server::bind_listener(port)?;
+    println!("Listening on 0.0.0.0:{port} with transfer code {code}");
     let stdin = io::stdin();
     let mut decision_all: Option<bool> = None;
     let mut pending = None;
@@ -452,11 +578,13 @@ fn receive(code: String) -> Result<(), String> {
             }
         };
         if accept {
-            println!("Approved {peer}. Receiving files...");
+            println!("Connected. Peer transfer code: {peer}");
+            println!("Receiving files...");
             match crate::client::accept_request(stream) {
                 Ok(()) => println!("Transfer completed"),
                 Err(error) => eprintln!("Transfer failed: {error}"),
             }
+            return Ok(());
         } else {
             crate::client::reject_request(&mut stream)?;
         }

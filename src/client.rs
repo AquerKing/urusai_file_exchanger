@@ -199,8 +199,8 @@ pub fn serve_connection(mut s: TcpStream, _code: String) -> Result<(), String> {
     accept_request(s)
 }
 
-pub fn bind_listener() -> Result<TcpListener, String> {
-    bind_listener_at("0.0.0.0:8090".parse().unwrap())
+pub fn bind_listener(port: u16) -> Result<TcpListener, String> {
+    bind_listener_at(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port))
 }
 
 fn bind_listener_at(addr: SocketAddrV4) -> Result<TcpListener, String> {
@@ -210,8 +210,8 @@ fn bind_listener_at(addr: SocketAddrV4) -> Result<TcpListener, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TransferProgress, accept_request, bind_listener_at, connect, finish, read_request,
-        send_batch_with_progress,
+        TransferProgress, accept_request, bind_listener, bind_listener_at, connect, finish,
+        read_request, send_batch_with_progress,
     };
     use std::{
         fs,
@@ -228,6 +228,15 @@ mod tests {
         assert!(bind_listener_at(addr).is_err());
     }
 
+    #[test]
+    fn listener_uses_requested_port() {
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let listener = bind_listener(port).unwrap();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert!(bind_listener(port).is_err());
+    }
     #[test]
     fn local_file_transfer_completes_over_ephemeral_client_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

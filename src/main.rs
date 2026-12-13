@@ -2,6 +2,7 @@ mod cli;
 mod client;
 mod protocol;
 mod server;
+mod session;
 mod transfer;
 mod transport;
 
