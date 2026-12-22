@@ -1076,6 +1076,9 @@ impl UnixTerminalMode {
         let original = unsafe { original.assume_init() };
         let mut raw = original;
         unsafe { libc::cfmakeraw(&mut raw) };
+        // Keep newline-to-CRLF output processing; cfmakeraw disables OPOST,
+        // which makes each println continue at the previous column.
+        raw.c_oflag = original.c_oflag;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == -1 {
             return Err(io::Error::last_os_error());
         }
