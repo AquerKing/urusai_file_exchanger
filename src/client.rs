@@ -1,5 +1,5 @@
 use crate::{
-    protocol::Kind,
+    protocol::{Kind, MAX_FRAME},
     transfer::{checksum, reader, writer},
     transport::tcp,
 };
@@ -84,34 +84,54 @@ pub fn send_batch_with_progress(
         (entries.len() as u32).to_be_bytes().to_vec(),
     )?;
     for (n, (name, data)) in entries.iter().enumerate() {
-        let mut p = Vec::new();
-        putstr(&mut p, name);
-        p.extend((data.len() as u64).to_be_bytes());
-        p.extend(checksum::digest(data));
-        tcp::send(s, Kind::Entry, n as u64 + 3, p)?
+        let mut payload = Vec::new();
+        putstr(&mut payload, name);
+        payload.extend((data.len() as u64).to_be_bytes());
+        payload.extend(checksum::digest(data));
+        tcp::send(s, Kind::Entry, n as u64 + 3, payload)?;
     }
-    let f = tcp::recv(s)?;
-    if f.kind != Kind::Accept {
+    let response = tcp::recv(s)?;
+    if response.kind != Kind::Accept {
         return Err("Receiver rejected transfer".into());
     }
-    // 通过清单确认后，才开始逐文件发送数据。
     for (n, (name, data)) in entries.iter().enumerate() {
-        let mut p = Vec::new();
-        putstr(&mut p, name);
-        let prefix = p.len();
-        p.extend(data);
-        let mut written = 0usize;
-        tcp::send_with_progress(s, Kind::Data, n as u64 + 3, p, |chunk| {
-            let before = written.saturating_sub(prefix).min(data.len());
-            written += chunk;
-            let after = written.saturating_sub(prefix).min(data.len());
-            if after != before {
-                progress(TransferProgress::Advanced {
-                    index: n,
-                    bytes: after as u64,
-                });
+        let mut path_prefix = Vec::new();
+        putstr(&mut path_prefix, name);
+        let chunk_limit = MAX_FRAME
+            .checked_sub(path_prefix.len() + 8)
+            .ok_or("Path is too long for a data frame")?;
+        if chunk_limit == 0 {
+            return Err("Path is too long for a data frame".into());
+        }
+
+        // 每帧携带路径和偏移量，接收端据此校验并按顺序拼接文件块。
+        let mut offset = 0usize;
+        loop {
+            let end = (offset + chunk_limit).min(data.len());
+            let mut payload = Vec::with_capacity(path_prefix.len() + 8 + end - offset);
+            payload.extend_from_slice(&path_prefix);
+            payload.extend((offset as u64).to_be_bytes());
+            payload.extend_from_slice(&data[offset..end]);
+            let frame_start = offset;
+            let frame_len = end - offset;
+            let prefix_len = path_prefix.len() + 8;
+            let mut written = 0usize;
+            tcp::send_with_progress(s, Kind::Data, n as u64 + 3, payload, |written_now| {
+                let before = written.saturating_sub(prefix_len).min(frame_len);
+                written += written_now;
+                let after = written.saturating_sub(prefix_len).min(frame_len);
+                if after > before {
+                    progress(TransferProgress::Advanced {
+                        index: n,
+                        bytes: (frame_start + after) as u64,
+                    });
+                }
+            })?;
+            offset = end;
+            if offset == data.len() {
+                break;
             }
-        })?;
+        }
         progress(TransferProgress::Completed { index: n });
     }
     // End 表示数据已全部发出；最终成功以接收端校验后的 Result 为准。
@@ -186,18 +206,36 @@ pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
         }
         tcp::send(&mut s, Kind::Accept, 0, vec![])?;
         let root = Path::new("ufx_received");
-        for (name, size, hash) in list {
-            let f = tcp::recv(&mut s)?;
-            let mut c = f.payload.as_slice();
-            let got = getstr(&mut c)?;
-            if got != name || c.len() != size {
-                return Err("File data mismatch".into());
+        for (index, (name, size, hash)) in list.into_iter().enumerate() {
+            let mut data = Vec::with_capacity(size);
+            loop {
+                let frame = tcp::recv(&mut s)?;
+                if frame.kind != Kind::Data || frame.id != index as u64 + 3 {
+                    return Err("Expected file data frame".into());
+                }
+                let mut payload = frame.payload.as_slice();
+                let got = getstr(&mut payload)?;
+                if got != name || payload.len() < 8 {
+                    return Err("File data mismatch".into());
+                }
+                let offset = u64::from_be_bytes(payload[..8].try_into().unwrap()) as usize;
+                let chunk = &payload[8..];
+                if offset != data.len() || chunk.len() > size - data.len() {
+                    return Err("Invalid file data offset or length".into());
+                }
+                if chunk.is_empty() && size != 0 {
+                    return Err("Empty file data chunk".into());
+                }
+                data.extend_from_slice(chunk);
+                if data.len() == size {
+                    break;
+                }
             }
             // 校验内容摘要后才落盘，避免把不完整或损坏的数据当作成功文件。
-            if checksum::digest(c) != hash {
+            if checksum::digest(&data) != hash {
                 return Err("Checksum mismatch".into());
             }
-            writer::write(root, &name, c)?
+            writer::write(root, &name, &data)?
         }
         let end = tcp::recv(&mut s)?;
         if end.kind != Kind::End {
@@ -268,7 +306,8 @@ mod tests {
         let source_file = std::env::temp_dir().join(&file_name);
         let source_second = std::env::temp_dir().join(&second_name);
         fs::write(&source_file, b"transfer regression test").unwrap();
-        fs::write(&source_second, vec![42u8; 180_000]).unwrap();
+        let large_data = (0..2_500_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        fs::write(&source_second, &large_data).unwrap();
 
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -295,7 +334,7 @@ mod tests {
         server.join().unwrap().unwrap();
 
         assert!(
-            matches!(&updates[0], TransferProgress::Started(files) if files.len() == 2 && files[0].1 == 24 && files[1].1 == 180_000)
+            matches!(&updates[0], TransferProgress::Started(files) if files.len() == 2 && files[0].1 == 24 && files[1].1 == 2_500_000)
         );
         assert!(matches!(
             updates.last(),
@@ -310,13 +349,13 @@ mod tests {
             .collect();
         assert!(large_updates.len() > 1);
         assert!(large_updates.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(large_updates.last(), Some(&180_000));
+        assert_eq!(large_updates.last(), Some(&2_500_000));
 
         assert_eq!(
             fs::read(&received_file).unwrap(),
             b"transfer regression test"
         );
-        assert_eq!(fs::read(&received_second).unwrap(), vec![42u8; 180_000]);
+        assert_eq!(fs::read(&received_second).unwrap(), large_data);
         fs::remove_file(received_file).unwrap();
         fs::remove_file(received_second).unwrap();
         let _ = fs::remove_dir(received_root);
