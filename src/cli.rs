@@ -350,7 +350,18 @@ fn continuous(
                 Event::Connected(s) => {
                     rs.lock().unwrap().push(s);
                 }
-                Event::Closed(id) => rs.lock().unwrap().retain(|s| s.id != id),
+                Event::Closed(id) => {
+                    let removed = {
+                        let mut sessions = rs.lock().unwrap();
+                        let previous_len = sessions.len();
+                        sessions.retain(|session| session.id != id);
+                        sessions.len() != previous_len
+                    };
+                    if removed {
+                        print!("\r\x1b[2KPeer disconnected (session {id})\n{prompt}> ");
+                        let _ = io::stdout().flush();
+                    }
+                }
                 Event::Notice(text) => {
                     print!("\r\x1b[2K{text}\n{prompt}> ");
                     let _ = io::stdout().flush();
@@ -422,8 +433,8 @@ fn continuous(
                         }
                         print!("\r\x1b[2KTransfer complete\n{prompt}> ");
                         let _ = io::stdout().flush();
-                    } else {
-                        print!("\r\x1b[2KTransfer failed, queue retained\n{prompt}> ");
+                    } else if let Err(error) = result {
+                        print!("\r\x1b[2KTransfer failed: {error}; queue retained\n{prompt}> ");
                         let _ = io::stdout().flush();
                     }
                 }
@@ -432,7 +443,7 @@ fn continuous(
     });
     if let Some(addr) = target {
         for attempt in 1..=5 {
-            match crate::client::connect(addr, &code) {
+            match crate::client::connect_continuous(addr, &code) {
                 Ok(stream) => {
                     claimed.store(true, Ordering::Release);
                     let s = Session::start(stream, tx.clone())?;
@@ -469,7 +480,9 @@ fn continuous(
         // 命令只修改队列/会话状态，实际网络发送交给 Session 后台任务。
         match words[0].as_str() {
             "connect" if words.len() == 2 => {
-                match parse_target(&words[1]).and_then(|a| crate::client::connect(a, &code)) {
+                match parse_target(&words[1])
+                    .and_then(|a| crate::client::connect_continuous(a, &code))
+                {
                     Ok(stream) => match Session::start(stream, tx.clone()) {
                         Ok(s) => {
                             let _ = tx.send(Event::Connected(s));
@@ -550,14 +563,23 @@ fn receive(code: String, port: u16) -> Result<(), String> {
                     .0
             }
         };
-        let peer = match crate::client::read_request(&mut stream) {
-            Ok(peer) => peer,
+        let request = match crate::client::read_request(&mut stream) {
+            Ok(request) => request,
             Err(error) => {
                 eprintln!("Invalid client request: {error}");
                 let _ = crate::client::reject_request(&mut stream);
                 continue;
             }
         };
+        if request.mode != crate::client::TransferMode::Instant {
+            eprintln!("Rejected continuous-mode peer; use --mode continuous on both sides");
+            crate::client::reject_request_with_reason(
+                &mut stream,
+                "Receiver requires single-transfer mode",
+            )?;
+            continue;
+        }
+        let peer = request.code;
         println!("Client request with transfer code: {peer}");
         // ya/na 将当前选择保存下来，后续请求沿用该决定。
         let accept = if let Some(accept) = decision_all {

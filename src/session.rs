@@ -42,7 +42,7 @@ pub enum Event {
 pub struct Session {
     pub id: u64,
     writer: Mutex<TcpStream>,
-    reply: Mutex<HashMap<u64, Sender<Kind>>>,
+    reply: Mutex<HashMap<u64, Sender<(Kind, Vec<u8>)>>>,
     sending: AtomicBool,
     closed: AtomicBool,
     events: Sender<Event>,
@@ -64,6 +64,15 @@ fn getstr(buf: &mut &[u8]) -> Result<String, String> {
     let (text, rest) = buf.split_at(len);
     *buf = rest;
     String::from_utf8(text.to_vec()).map_err(|_| "Invalid UTF-8 path".into())
+}
+// 将接收端返回的拒绝原因附到发送端错误，便于界面显示具体失败点。
+fn reply_error(fallback: &str, payload: &[u8]) -> String {
+    let detail = String::from_utf8_lossy(payload).trim().to_owned();
+    if detail.is_empty() {
+        fallback.to_owned()
+    } else {
+        format!("{fallback}: {detail}")
+    }
 }
 // 先拦截常见路径穿越形式；落盘时 writer 还会再次检查路径组件。
 fn safe_path(name: &str) -> bool {
@@ -120,9 +129,11 @@ impl Session {
         tcp::send(&mut self.writer.lock().unwrap(), kind, id, payload)
     }
     pub fn close(&self) {
+        if self.is_closed() {
+            return;
+        }
+        // 对端读循环负责回复 GoodbyeAck 并退出，随后本地读线程发布 Closed。
         let _ = self.send(Kind::Goodbye, 0, vec![]);
-        let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
-        self.closed.store(true, Ordering::Release);
     }
     // 每个会话同一时刻只允许一个本地发送任务。
     pub fn transfer(self: &Arc<Self>, paths: Vec<PathBuf>) -> Result<(), String> {
@@ -177,12 +188,13 @@ impl Session {
                 payload.extend(checksum::digest(bytes));
                 self.send(Kind::Entry, batch_id, payload)?;
             }
-            match rx
+            let (kind, payload) = rx
                 .recv()
-                .map_err(|_| "Connection closed before manifest approval".to_string())?
-            {
+                .map_err(|_| "Connection closed before manifest approval".to_string())?;
+            match kind {
                 Kind::Accept => {}
-                _ => return Err("Receiver rejected manifest".into()),
+                Kind::Reject => return Err(reply_error("Receiver rejected manifest", &payload)),
+                _ => return Err("Unexpected response to manifest".into()),
             }
             // 每个 Data 帧带条目序号，接收端可按序号追加到对应文件缓存。
             for (index, (_, bytes)) in entries.iter().enumerate() {
@@ -207,12 +219,13 @@ impl Session {
                     .ok();
             }
             self.send(Kind::End, batch_id, vec![])?;
-            match rx
+            let (kind, payload) = rx
                 .recv()
-                .map_err(|_| "Connection closed before transfer result".to_string())?
-            {
+                .map_err(|_| "Connection closed before transfer result".to_string())?;
+            match kind {
                 Kind::Result => Ok(()),
-                _ => Err("Receiver failed to verify transfer".into()),
+                Kind::Reject => Err(reply_error("Receiver failed to verify transfer", &payload)),
+                _ => Err("Unexpected response to transfer".into()),
             }
         })();
         self.reply.lock().unwrap().remove(&batch_id);
@@ -227,7 +240,7 @@ impl Session {
             match frame.kind {
                 Kind::Accept | Kind::Result | Kind::Reject => {
                     if let Some(reply) = self.reply.lock().unwrap().get(&frame.id) {
-                        reply.send(frame.kind).ok();
+                        reply.send((frame.kind, frame.payload)).ok();
                     }
                 }
                 Kind::Begin => {
@@ -392,31 +405,82 @@ impl Incoming {
 // 完成 Hello 握手后将连接交给持续会话管理。
 pub fn accept(stream: TcpStream, events: Sender<Event>) -> Result<Arc<Session>, String> {
     let mut stream = stream;
-    let peer_code = client::read_request(&mut stream)?;
+    let request = client::read_request(&mut stream)?;
+    if request.mode != client::TransferMode::Continuous {
+        client::reject_request_with_reason(&mut stream, "Receiver requires continuous mode")?;
+        return Err("Peer uses single-transfer mode".into());
+    }
     tcp::send(&mut stream, Kind::HelloAck, 0, vec![1, 0])?;
     events
         .send(Event::Notice(format!(
-            "Connected. Peer transfer code: {peer_code}"
+            "Connected. Peer transfer code: {}",
+            request.code
         )))
         .ok();
     Session::start(stream, events)
 }
-
 #[cfg(test)]
 mod tests {
     use super::{Event, Session};
     use std::{
         fs,
-        net::{TcpListener, TcpStream},
+        net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
         path::PathBuf,
         sync::mpsc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     #[test]
+    fn connected_peer_can_transfer_after_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let (server_tx, server_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            super::accept(stream, server_tx).unwrap()
+        });
+        let (client_tx, client_rx) = mpsc::channel();
+        let stream = crate::client::connect_continuous(addr, "CLIENT1").unwrap();
+        let client = Session::start(stream, client_tx).unwrap();
+        let server_session = server.join().unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("handshake-{nonce}.txt");
+        let source = std::env::temp_dir().join(&name);
+        let received = PathBuf::from("ufx_received").join(&name);
+        fs::write(&source, b"queued before connection").unwrap();
+
+        client.transfer(vec![source.clone()]).unwrap();
+        loop {
+            match client_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::TransferDone(_, Ok(())) => break,
+                Event::TransferDone(_, Err(error)) => panic!("transfer failed: {error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(fs::read(&received).unwrap(), b"queued before connection");
+
+        fs::remove_file(source).unwrap();
+        fs::remove_file(received).unwrap();
+        client.close();
+        let wait_for_close = |rx: &mpsc::Receiver<Event>| {
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Event::Closed(_) => break,
+                    _ => {}
+                }
+            }
+        };
+        wait_for_close(&client_rx);
+        wait_for_close(&server_rx);
+        server_session.close();
+    }
+    #[test]
     fn both_peers_can_transfer_at_the_same_time() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
         let accept = std::thread::spawn(move || listener.accept().unwrap().0);
         let left = TcpStream::connect(addr).unwrap();
         let right = accept.join().unwrap();

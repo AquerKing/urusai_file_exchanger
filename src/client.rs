@@ -28,9 +28,14 @@ fn getstr(c: &mut &[u8]) -> Result<String, String> {
     String::from_utf8(s.to_vec()).map_err(|e| e.to_string())
 }
 
-// 不显示等待提示的连接握手封装，供调用方复用。
+// 单次模式连接使用普通文件批次协议。
 pub fn connect(addr: SocketAddrV4, code: &str) -> Result<TcpStream, String> {
     connect_with_approval(addr, code, || {})
+}
+
+// 持续模式连接会在 Hello 中声明会话协议，避免与单次接收端错配。
+pub fn connect_continuous(addr: SocketAddrV4, code: &str) -> Result<TcpStream, String> {
+    connect_with_mode(addr, code, TransferMode::Continuous, || {})
 }
 
 // 发 Hello 并等待接收端确认；等待回调仅用于 CLI 提示。
@@ -39,18 +44,38 @@ pub fn connect_with_approval(
     code: &str,
     waiting: impl FnOnce(),
 ) -> Result<TcpStream, String> {
+    connect_with_mode(addr, code, TransferMode::Instant, waiting)
+}
+
+fn connect_with_mode(
+    addr: SocketAddrV4,
+    code: &str,
+    mode: TransferMode,
+    waiting: impl FnOnce(),
+) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    let mut p = vec![1, 0];
-    putstr(&mut p, code);
-    tcp::send(&mut s, Kind::Hello, 1, p)?;
+    let mut payload = vec![1, mode as u8];
+    putstr(&mut payload, code);
+    tcp::send(&mut s, Kind::Hello, 1, payload)?;
     waiting();
-    let f = tcp::recv(&mut s)?;
-    if f.kind != Kind::HelloAck {
-        return Err(String::from_utf8_lossy(&f.payload).into_owned());
+    let response = tcp::recv(&mut s)?;
+    if response.kind != Kind::HelloAck {
+        return Err(String::from_utf8_lossy(&response.payload).into_owned());
     }
     Ok(s)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum TransferMode {
+    Instant = 0,
+    Continuous = 1,
+}
+
+pub struct ClientRequest {
+    pub code: String,
+    pub mode: TransferMode,
+}
 pub fn send_batch(s: &mut TcpStream, paths: &[std::path::PathBuf]) -> Result<(), String> {
     send_batch_with_progress(s, paths, |_| {}, || {})
 }
@@ -155,26 +180,33 @@ pub fn finish(s: &mut TcpStream) -> Result<(), String> {
     }
 }
 
-pub fn read_request(s: &mut TcpStream) -> Result<String, String> {
-    let h = tcp::recv(s)?;
-    if h.kind != Kind::Hello {
+pub fn read_request(s: &mut TcpStream) -> Result<ClientRequest, String> {
+    let hello = tcp::recv(s)?;
+    if hello.kind != Kind::Hello {
         return Err("Expected HELLO".into());
     }
-    if h.payload.len() < 2 {
-        return Err("Malformed HELLO".into());
+    if hello.payload.len() < 2 || hello.payload[0] != 1 {
+        return Err("Malformed HELLO version".into());
     }
-    let mut cur = &h.payload[2..];
-    let peer = getstr(&mut cur)?;
-    if peer.is_empty() {
+    let mode = match hello.payload[1] {
+        0 => TransferMode::Instant,
+        1 => TransferMode::Continuous,
+        _ => return Err("Unknown transfer mode".into()),
+    };
+    let mut cursor = &hello.payload[2..];
+    let code = getstr(&mut cursor)?;
+    if code.is_empty() {
         return Err("Transfer code required".into());
     }
-    Ok(peer)
+    Ok(ClientRequest { code, mode })
 }
-
 pub fn reject_request(s: &mut TcpStream) -> Result<(), String> {
-    tcp::send(s, Kind::Reject, 0, b"Request rejected".to_vec())
+    reject_request_with_reason(s, "Request rejected")
 }
 
+pub fn reject_request_with_reason(s: &mut TcpStream, reason: &str) -> Result<(), String> {
+    tcp::send(s, Kind::Reject, 0, reason.as_bytes().to_vec())
+}
 // 单次接收端：接收清单，批准后接收数据、校验并写入磁盘。
 pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
     tcp::send(&mut s, Kind::HelloAck, 0, vec![1, 0])?;
@@ -246,7 +278,11 @@ pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
 }
 
 pub fn serve_connection(mut s: TcpStream, _code: String) -> Result<(), String> {
-    read_request(&mut s)?;
+    let request = read_request(&mut s)?;
+    if request.mode != TransferMode::Instant {
+        reject_request_with_reason(&mut s, "Receiver requires single-transfer mode")?;
+        return Err("Peer uses continuous mode".into());
+    }
     accept_request(s)
 }
 
@@ -291,6 +327,20 @@ mod tests {
     }
 
     #[test]
+    fn continuous_receiver_rejects_single_mode_before_transfer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (events, _) = std::sync::mpsc::channel();
+            crate::session::accept(stream, events)
+        });
+
+        let error = connect(addr, "CLIENT1").unwrap_err();
+        assert!(error.contains("Receiver requires continuous mode"));
+        assert!(server.join().unwrap().is_err());
+    }
+    #[test]
     fn local_file_transfer_completes_over_ephemeral_client_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
@@ -314,7 +364,9 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            assert_eq!(read_request(&mut stream).unwrap(), "CLIENT1");
+            let request = read_request(&mut stream).unwrap();
+            assert_eq!(request.code, "CLIENT1");
+            assert_eq!(request.mode, super::TransferMode::Instant);
             accept_request(stream)
         });
         let mut stream = connect(address, "CLIENT1").unwrap();
