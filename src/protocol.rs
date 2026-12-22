@@ -3,6 +3,7 @@ pub mod message;
 
 // 限制单帧负载，防止根据不可信长度字段分配过大内存。
 pub const MAX_FRAME: usize = 1024 * 1024;
+pub const VERSION: u8 = 2;
 
 // 消息编号写入帧头的 Kind 字节，编号属于协议的一部分。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Kind {
     Result = 9,
     Goodbye = 10,
     GoodbyeAck = 11,
+    DataAck = 12,
+    DataNack = 13,
 }
 
 // 解析网络收到的消息编号；未知编号直接作为协议错误返回。
@@ -37,6 +40,8 @@ impl TryFrom<u8> for Kind {
             9 => Self::Result,
             10 => Self::Goodbye,
             11 => Self::GoodbyeAck,
+            12 => Self::DataAck,
+            13 => Self::DataNack,
             _ => return Err(format!("Unknown message type {v}")),
         })
     }

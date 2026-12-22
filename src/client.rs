@@ -1,12 +1,20 @@
 use crate::{
-    protocol::{Kind, MAX_FRAME},
+    protocol::{Kind, MAX_FRAME, VERSION},
     transfer::{checksum, reader, writer},
     transport::tcp,
 };
 use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
     net::{SocketAddrV4, TcpListener, TcpStream},
     path::Path,
+    time::{Duration, Instant},
 };
+
+const CHUNK_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+const CHUNK_RETRIES: usize = 3;
+const CHUNK_WINDOW: usize = 16;
 
 // 字符串统一用大端序 u32 字节长度前缀，路径内容按 UTF-8 编码。
 fn putstr(v: &mut Vec<u8>, s: &str) {
@@ -62,7 +70,7 @@ fn connect_with_mode(
     waiting: impl FnOnce(),
 ) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    let mut payload = vec![1, mode as u8];
+    let mut payload = vec![VERSION, mode as u8];
     putstr(&mut payload, code);
     tcp::send(&mut s, Kind::Hello, 1, payload)?;
     waiting();
@@ -95,20 +103,16 @@ pub enum TransferProgress {
     Completed { index: usize },
 }
 
-// 单次模式按“清单确认 -> 文件数据 -> End/Result”顺序传输。
+// 单次模式先流式扫描生成清单，再流式发送数据块并逐块等待确认。
 pub fn send_batch_with_progress(
     s: &mut TcpStream,
     paths: &[std::path::PathBuf],
     mut progress: impl FnMut(TransferProgress),
     awaiting_result: impl FnOnce(),
 ) -> Result<(), String> {
-    // 先收集条目以便发送完整清单和摘要；此处文件内容会进入内存。
     let entries = reader::collect(paths)?;
     progress(TransferProgress::Started(
-        entries
-            .iter()
-            .map(|(name, data)| (name.clone(), data.len() as u64))
-            .collect(),
+        entries.iter().map(|e| (e.name.clone(), e.size)).collect(),
     ));
     tcp::send(
         s,
@@ -116,65 +120,275 @@ pub fn send_batch_with_progress(
         2,
         (entries.len() as u32).to_be_bytes().to_vec(),
     )?;
-    for (n, (name, data)) in entries.iter().enumerate() {
+    for (index, entry) in entries.iter().enumerate() {
         let mut payload = Vec::new();
-        putstr(&mut payload, name);
-        payload.extend((data.len() as u64).to_be_bytes());
-        payload.extend(checksum::digest(data));
-        tcp::send(s, Kind::Entry, n as u64 + 3, payload)?;
+        putstr(&mut payload, &entry.name);
+        payload.extend(entry.size.to_be_bytes());
+        payload.extend(entry.hash);
+        tcp::send(s, Kind::Entry, index as u64 + 3, payload)?;
     }
-    let response = tcp::recv(s)?;
-    if response.kind != Kind::Accept {
+    if tcp::recv(s)?.kind != Kind::Accept {
         return Err("Receiver rejected transfer".into());
     }
-    for (n, (name, data)) in entries.iter().enumerate() {
-        let mut path_prefix = Vec::new();
-        putstr(&mut path_prefix, name);
-        let chunk_limit = MAX_FRAME
-            .checked_sub(path_prefix.len() + 8)
-            .ok_or("Path is too long for a data frame")?;
-        if chunk_limit == 0 {
-            return Err("Path is too long for a data frame".into());
-        }
 
-        // 每帧携带路径和偏移量，接收端据此校验并按顺序拼接文件块。
-        let mut offset = 0usize;
-        loop {
-            let end = (offset + chunk_limit).min(data.len());
-            let mut payload = Vec::with_capacity(path_prefix.len() + 8 + end - offset);
-            payload.extend_from_slice(&path_prefix);
-            payload.extend((offset as u64).to_be_bytes());
-            payload.extend_from_slice(&data[offset..end]);
-            let frame_start = offset;
-            let frame_len = end - offset;
-            let prefix_len = path_prefix.len() + 8;
-            let mut written = 0usize;
-            tcp::send_with_progress(s, Kind::Data, n as u64 + 3, payload, |written_now| {
-                let before = written.saturating_sub(prefix_len).min(frame_len);
-                written += written_now;
-                let after = written.saturating_sub(prefix_len).min(frame_len);
-                if after > before {
-                    progress(TransferProgress::Advanced {
-                        index: n,
-                        bytes: (frame_start + after) as u64,
-                    });
+    let mut ack_reader = tcp::FrameReader::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(source) = &entry.source {
+            let mut file = File::open(source).map_err(|e| e.to_string())?;
+            let mut hasher = checksum::hasher();
+            let mut sent = 0u64;
+            let mut sequence = 0u64;
+            let mut buffer = vec![
+                0u8;
+                MAX_FRAME
+                    .saturating_sub(entry.name.len() + 16)
+                    .min(256 * 1024)
+            ];
+            if buffer.is_empty() {
+                return Err("Path is too long for a data frame".into());
+            }
+            loop {
+                let mut window = Vec::with_capacity(CHUNK_WINDOW);
+                for _ in 0..CHUNK_WINDOW {
+                    let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
+                    if count == 0 {
+                        break;
+                    }
+                    let chunk = &buffer[..count];
+                    checksum::update(&mut hasher, chunk);
+                    let mut payload = Vec::new();
+                    putstr(&mut payload, &entry.name);
+                    payload.extend(sequence.to_be_bytes());
+                    payload.extend_from_slice(chunk);
+                    window.push((sequence, payload, count));
+                    sequence += 1;
                 }
-            })?;
-            offset = end;
-            if offset == data.len() {
-                break;
+                if window.is_empty() {
+                    break;
+                }
+                for (seq, payload, _) in &window {
+                    tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?;
+                    let _ = seq;
+                }
+                let mut acknowledged = std::collections::HashSet::new();
+                let mut attempts = 1;
+                while acknowledged.len() < window.len() {
+                    let deadline = Instant::now() + CHUNK_ACK_TIMEOUT;
+                    while acknowledged.len() < window.len() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() { break; }
+                        match ack_reader.recv_timeout(s, remaining)? {
+                            Some(frame) if frame.id == index as u64 + 3 && (frame.kind == Kind::DataAck || frame.kind == Kind::DataNack) => {
+                                if frame.payload.len() != 8 { return Err("Malformed data acknowledgement".into()); }
+                                let ack_seq = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                                if frame.kind == Kind::DataAck && window.iter().any(|item| item.0 == ack_seq) {
+                                    acknowledged.insert(ack_seq);
+                                } else if frame.kind == Kind::DataNack {
+                                    if let Some((_, payload, _)) = window.iter().find(|item| item.0 == ack_seq) {
+                                        tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?;
+                                    }
+                                }
+                            }
+                            Some(_) => return Err("Unexpected frame while waiting for data acknowledgement".into()),
+                            None => break,
+                        }
+                    }
+                    if acknowledged.len() == window.len() { break; }
+                    if attempts >= CHUNK_RETRIES { return Err("No acknowledgement for data window".into()); }
+                    for (seq, payload, _) in &window {
+                        if !acknowledged.contains(seq) { tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?; }
+                    }
+                    attempts += 1;
+                }
+                for (_, _, count) in window {
+                    sent += count as u64;
+                    progress(TransferProgress::Advanced { index, bytes: sent });
+                }
+            }
+            if sent != entry.size || checksum::finish(hasher) != entry.hash {
+                return Err(format!("Source changed during transfer: {}", entry.name));
             }
         }
-        progress(TransferProgress::Completed { index: n });
+        progress(TransferProgress::Completed { index });
     }
-    // End 表示数据已全部发出；最终成功以接收端校验后的 Result 为准。
     tcp::send(s, Kind::End, 0, vec![])?;
     awaiting_result();
-    let f = tcp::recv(s)?;
-    if f.kind == Kind::Result {
+    let result = tcp::recv(s)?;
+    if result.kind == Kind::Result {
         Ok(())
     } else {
         Err("Transfer failed".into())
+    }
+}
+
+fn send_chunk_with_retry(
+    stream: &mut TcpStream,
+    reader: &mut tcp::FrameReader,
+    id: u64,
+    sequence: u64,
+    payload: Vec<u8>,
+) -> Result<(), String> {
+    for attempt in 0..CHUNK_RETRIES {
+        tcp::send(stream, Kind::Data, id, payload.clone())?;
+        let deadline = Instant::now() + CHUNK_ACK_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match reader.recv_timeout(stream, remaining)? {
+                Some(frame) if frame.kind == Kind::DataAck && frame.id == id => {
+                    if frame.payload.len() != 8 {
+                        return Err("Malformed data acknowledgement".into());
+                    }
+                    let acknowledged = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                    if acknowledged == sequence {
+                        return Ok(());
+                    }
+                }
+                Some(frame) if frame.kind == Kind::DataNack && frame.id == id => {
+                    if frame.payload.len() != 8 {
+                        return Err("Malformed data negative acknowledgement".into());
+                    }
+                    let expected = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                    if expected != sequence {
+                        return Err("Receiver requested a different data chunk".into());
+                    }
+                    break;
+                }
+                Some(_) => {
+                    return Err("Unexpected frame while waiting for data acknowledgement".into());
+                }
+                None => break,
+            }
+        }
+        if attempt + 1 == CHUNK_RETRIES {
+            break;
+        }
+    }
+    Err(format!("No acknowledgement for data chunk {sequence}"))
+}
+
+// 单次接收端流式写临时文件；校验通过后才原子替换目标文件。
+pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
+    tcp::send(&mut s, Kind::HelloAck, 0, vec![VERSION, 0])?;
+    loop {
+        let begin = tcp::recv(&mut s)?;
+        if begin.kind == Kind::Goodbye {
+            tcp::send(&mut s, Kind::GoodbyeAck, 0, vec![])?;
+            return Ok(());
+        }
+        if begin.kind != Kind::Begin || begin.payload.len() != 4 {
+            return Err("Expected transfer begin".into());
+        }
+        let count = u32::from_be_bytes(begin.payload[..4].try_into().unwrap()) as usize;
+        if count == 0 || count > 100_000 {
+            return Err("Invalid manifest count".into());
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut names = HashSet::new();
+        for index in 0..count {
+            let frame = tcp::recv(&mut s)?;
+            if frame.kind != Kind::Entry || frame.id != index as u64 + 3 {
+                return Err("Expected manifest entry".into());
+            }
+            let mut cursor = frame.payload.as_slice();
+            let name = getstr(&mut cursor)?;
+            if cursor.len() != 40 || !names.insert(name.clone()) {
+                return Err("Invalid manifest entry".into());
+            }
+            let size = u64::from_be_bytes(cursor[..8].try_into().unwrap());
+            let hash: [u8; 32] = cursor[8..40].try_into().unwrap();
+            entries.push((name, size, hash));
+        }
+        tcp::send(&mut s, Kind::Accept, 0, vec![])?;
+        let root = Path::new("ufx_received");
+        let mut previous = HashMap::<u64, (String, u64)>::new();
+        for (index, (name, size, expected_hash)) in entries.into_iter().enumerate() {
+            if name.ends_with('/') {
+                if size != 0 || expected_hash != checksum::digest(&[]) {
+                    return Err("Invalid directory entry".into());
+                }
+                writer::create_dir(root, &name)?;
+                continue;
+            }
+            let mut staged = writer::stage(root, &name)?;
+            let mut hasher = checksum::hasher();
+            let mut received = 0u64;
+            let mut expected_sequence = 0u64;
+            let frame_id = index as u64 + 3;
+            while received < size {
+                let frame = tcp::recv(&mut s)?;
+                if frame.kind != Kind::Data {
+                    return Err("Expected file data frame".into());
+                }
+                if let Some((old_name, old_sequence)) = previous.get(&frame.id) {
+                    if frame.id != frame_id {
+                        let mut p = frame.payload.as_slice();
+                        let got = getstr(&mut p)?;
+                        if got == *old_name && p.len() >= 8 {
+                            let seq = u64::from_be_bytes(p[..8].try_into().unwrap());
+                            if seq <= *old_sequence {
+                                send_data_ack(&mut s, frame.id, seq)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if frame.id != frame_id {
+                    return Err("Data frame belongs to the wrong file".into());
+                }
+                let mut p = frame.payload.as_slice();
+                if getstr(&mut p)? != name || p.len() < 8 {
+                    return Err("File data mismatch".into());
+                }
+                let sequence = u64::from_be_bytes(p[..8].try_into().unwrap());
+                let chunk = &p[8..];
+                if sequence < expected_sequence {
+                    send_data_ack(&mut s, frame_id, sequence)?;
+                    continue;
+                }
+                if sequence > expected_sequence {
+                    send_data_nack(&mut s, frame_id, expected_sequence)?;
+                    continue;
+                }
+                if chunk.is_empty() || chunk.len() as u64 > size - received {
+                    return Err("Invalid file chunk length".into());
+                }
+                staged.write_all(chunk)?;
+                checksum::update(&mut hasher, chunk);
+                received += chunk.len() as u64;
+                expected_sequence += 1;
+                send_data_ack(&mut s, frame_id, sequence)?;
+            }
+            if checksum::finish(hasher) != expected_hash {
+                return Err(format!("Checksum mismatch: {name}"));
+            }
+            staged.commit()?;
+            if expected_sequence > 0 {
+                previous.insert(frame_id, (name, expected_sequence - 1));
+            }
+        }
+        loop {
+            let end = tcp::recv(&mut s)?;
+            if end.kind == Kind::End {
+                break;
+            }
+            if end.kind == Kind::Data {
+                if let Some((name, last_sequence)) = previous.get(&end.id) {
+                    let mut p = end.payload.as_slice();
+                    if getstr(&mut p)? == *name && p.len() >= 8 {
+                        let sequence = u64::from_be_bytes(p[..8].try_into().unwrap());
+                        if sequence <= *last_sequence {
+                            send_data_ack(&mut s, end.id, sequence)?;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return Err("Expected transfer end".into());
+        }
+        tcp::send(&mut s, Kind::Result, 0, vec![1])?;
     }
 }
 
@@ -193,7 +407,7 @@ pub fn read_request(s: &mut TcpStream) -> Result<ClientRequest, String> {
     if hello.kind != Kind::Hello {
         return Err("Expected HELLO".into());
     }
-    if hello.payload.len() < 2 || hello.payload[0] != 1 {
+    if hello.payload.len() < 2 || hello.payload[0] != VERSION {
         return Err("Malformed HELLO version".into());
     }
     let mode = match hello.payload[1] {
@@ -211,78 +425,15 @@ pub fn read_request(s: &mut TcpStream) -> Result<ClientRequest, String> {
 pub fn reject_request(s: &mut TcpStream) -> Result<(), String> {
     reject_request_with_reason(s, "Request rejected")
 }
-
 pub fn reject_request_with_reason(s: &mut TcpStream, reason: &str) -> Result<(), String> {
     tcp::send(s, Kind::Reject, 0, reason.as_bytes().to_vec())
 }
-// 单次接收端：接收清单，批准后接收数据、校验并写入磁盘。
-pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
-    tcp::send(&mut s, Kind::HelloAck, 0, vec![1, 0])?;
-    loop {
-        let f = tcp::recv(&mut s)?;
-        if f.kind == Kind::Goodbye {
-            tcp::send(&mut s, Kind::GoodbyeAck, 0, vec![])?;
-            return Ok(());
-        }
-        if f.kind != Kind::Begin {
-            return Err("Expected transfer begin".into());
-        }
-        // Begin 负载只包含清单项数量，随后按数量读取 Entry。
-        let count =
-            u32::from_be_bytes(f.payload[..4].try_into().map_err(|_| "Bad manifest")?) as usize;
-        // 暂存清单，收到全部 Entry 后再允许发送端开始传数据。
-        let mut list = Vec::new();
-        for _ in 0..count {
-            let f = tcp::recv(&mut s)?;
-            if f.kind != Kind::Entry {
-                return Err("Expected manifest entry".into());
-            }
-            // Entry 按长度前缀解出路径，再读取固定长度的大小和 SHA-256。
-            let mut c = f.payload.as_slice();
-            let name = getstr(&mut c)?;
-            let size = u64::from_be_bytes(c[..8].try_into().map_err(|_| "Bad size")?) as usize;
-            let hash: [u8; 32] = c[8..40].try_into().map_err(|_| "Bad hash")?;
-            list.push((name, size, hash))
-        }
-        tcp::send(&mut s, Kind::Accept, 0, vec![])?;
-        let root = Path::new("ufx_received");
-        for (index, (name, size, hash)) in list.into_iter().enumerate() {
-            let mut data = Vec::with_capacity(size);
-            loop {
-                let frame = tcp::recv(&mut s)?;
-                if frame.kind != Kind::Data || frame.id != index as u64 + 3 {
-                    return Err("Expected file data frame".into());
-                }
-                let mut payload = frame.payload.as_slice();
-                let got = getstr(&mut payload)?;
-                if got != name || payload.len() < 8 {
-                    return Err("File data mismatch".into());
-                }
-                let offset = u64::from_be_bytes(payload[..8].try_into().unwrap()) as usize;
-                let chunk = &payload[8..];
-                if offset != data.len() || chunk.len() > size - data.len() {
-                    return Err("Invalid file data offset or length".into());
-                }
-                if chunk.is_empty() && size != 0 {
-                    return Err("Empty file data chunk".into());
-                }
-                data.extend_from_slice(chunk);
-                if data.len() == size {
-                    break;
-                }
-            }
-            // 校验内容摘要后才落盘，避免把不完整或损坏的数据当作成功文件。
-            if checksum::digest(&data) != hash {
-                return Err("Checksum mismatch".into());
-            }
-            writer::write(root, &name, &data)?
-        }
-        let end = tcp::recv(&mut s)?;
-        if end.kind != Kind::End {
-            return Err("Expected transfer end".into());
-        }
-        tcp::send(&mut s, Kind::Result, 0, vec![1])?
-    }
+
+fn send_data_ack(stream: &mut TcpStream, id: u64, sequence: u64) -> Result<(), String> {
+    tcp::send(stream, Kind::DataAck, id, sequence.to_be_bytes().to_vec())
+}
+fn send_data_nack(stream: &mut TcpStream, id: u64, expected: u64) -> Result<(), String> {
+    tcp::send(stream, Kind::DataNack, id, expected.to_be_bytes().to_vec())
 }
 
 pub fn serve_connection(mut s: TcpStream, _code: String) -> Result<(), String> {
@@ -307,14 +458,42 @@ fn bind_listener_at(addr: SocketAddrV4) -> Result<TcpListener, String> {
 mod tests {
     use super::{
         TransferProgress, accept_request, bind_listener, bind_listener_at, connect, finish,
-        read_request, send_batch_with_progress,
+        read_request, send_batch_with_progress, send_chunk_with_retry,
     };
+    use crate::transport::tcp;
     use std::{
         fs,
-        net::{Ipv4Addr, SocketAddrV4, TcpListener},
+        net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
         path::PathBuf,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn missing_chunk_ack_causes_same_sequence_to_be_retried() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let first = tcp::recv(&mut stream).unwrap();
+            assert_eq!(first.kind, crate::protocol::Kind::Data);
+            std::thread::sleep(Duration::from_millis(1_200));
+            let second = tcp::recv(&mut stream).unwrap();
+            assert_eq!(second.kind, crate::protocol::Kind::Data);
+            assert_eq!(first.id, second.id);
+            assert_eq!(first.payload, second.payload);
+            tcp::send(
+                &mut stream,
+                crate::protocol::Kind::DataAck,
+                second.id,
+                0u64.to_be_bytes().to_vec(),
+            )
+            .unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        let mut reader = tcp::FrameReader::new();
+        send_chunk_with_retry(&mut stream, &mut reader, 7, 0, b"test chunk".to_vec()).unwrap();
+        peer.join().unwrap();
+    }
 
     #[test]
     fn listener_binding_reports_a_port_conflict() {

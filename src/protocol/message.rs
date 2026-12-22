@@ -1,4 +1,4 @@
-use super::{Frame, Kind, MAX_FRAME};
+use super::{Frame, Kind, MAX_FRAME, VERSION};
 use std::io::{Read, Write};
 
 // 不需要进度通知时使用的帧写入入口。
@@ -18,7 +18,7 @@ pub fn write_with_progress<W: Write>(
         return Err("Frame too large".into());
     }
     w.write_all(b"UFXP")
-        .and_then(|_| w.write_all(&[1, f.kind as u8]))
+        .and_then(|_| w.write_all(&[VERSION, f.kind as u8]))
         .and_then(|_| w.write_all(&f.id.to_be_bytes()))
         .and_then(|_| w.write_all(&(f.payload.len() as u32).to_be_bytes()))
         .map_err(|e| e.to_string())?;
@@ -34,7 +34,7 @@ pub fn read<R: Read>(r: &mut R) -> Result<Frame, String> {
     // 固定头长度已知，读取完成后才能安全解释其中的长度字段。
     let mut h = [0u8; 18];
     r.read_exact(&mut h).map_err(|e| e.to_string())?;
-    if &h[..4] != b"UFXP" || h[4] != 1 {
+    if &h[..4] != b"UFXP" || h[4] != VERSION {
         return Err("Invalid protocol header/version".into());
     }
     let len = u32::from_be_bytes(h[14..18].try_into().unwrap()) as usize;
