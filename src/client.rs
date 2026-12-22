@@ -176,27 +176,56 @@ pub fn send_batch_with_progress(
                     let deadline = Instant::now() + CHUNK_ACK_TIMEOUT;
                     while acknowledged.len() < window.len() {
                         let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() { break; }
+                        if remaining.is_zero() {
+                            break;
+                        }
                         match ack_reader.recv_timeout(s, remaining)? {
-                            Some(frame) if frame.id == index as u64 + 3 && (frame.kind == Kind::DataAck || frame.kind == Kind::DataNack) => {
-                                if frame.payload.len() != 8 { return Err("Malformed data acknowledgement".into()); }
-                                let ack_seq = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
-                                if frame.kind == Kind::DataAck && window.iter().any(|item| item.0 == ack_seq) {
+                            Some(frame)
+                                if frame.id == index as u64 + 3
+                                    && (frame.kind == Kind::DataAck
+                                        || frame.kind == Kind::DataNack) =>
+                            {
+                                if frame.payload.len() != 8 {
+                                    return Err("Malformed data acknowledgement".into());
+                                }
+                                let ack_seq =
+                                    u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                                if frame.kind == Kind::DataAck
+                                    && window.iter().any(|item| item.0 == ack_seq)
+                                {
                                     acknowledged.insert(ack_seq);
                                 } else if frame.kind == Kind::DataNack {
-                                    if let Some((_, payload, _)) = window.iter().find(|item| item.0 == ack_seq) {
-                                        tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?;
+                                    if let Some((_, payload, _)) =
+                                        window.iter().find(|item| item.0 == ack_seq)
+                                    {
+                                        tcp::send(
+                                            s,
+                                            Kind::Data,
+                                            index as u64 + 3,
+                                            payload.clone(),
+                                        )?;
                                     }
                                 }
                             }
-                            Some(_) => return Err("Unexpected frame while waiting for data acknowledgement".into()),
+                            Some(_) => {
+                                return Err(
+                                    "Unexpected frame while waiting for data acknowledgement"
+                                        .into(),
+                                );
+                            }
                             None => break,
                         }
                     }
-                    if acknowledged.len() == window.len() { break; }
-                    if attempts >= CHUNK_RETRIES { return Err("No acknowledgement for data window".into()); }
+                    if acknowledged.len() == window.len() {
+                        break;
+                    }
+                    if attempts >= CHUNK_RETRIES {
+                        return Err("No acknowledgement for data window".into());
+                    }
                     for (seq, payload, _) in &window {
-                        if !acknowledged.contains(seq) { tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?; }
+                        if !acknowledged.contains(seq) {
+                            tcp::send(s, Kind::Data, index as u64 + 3, payload.clone())?;
+                        }
                     }
                     attempts += 1;
                 }

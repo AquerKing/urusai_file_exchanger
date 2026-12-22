@@ -26,6 +26,7 @@ const CHUNK: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CHUNK_ATTEMPTS: usize = 3;
+const CHUNK_WINDOW: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
@@ -209,25 +210,81 @@ impl Session {
                     let mut sequence = 0u64;
                     let mut buffer = vec![0u8; CHUNK];
                     loop {
-                        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-                        if count == 0 {
+                        let mut window = Vec::with_capacity(CHUNK_WINDOW);
+                        for _ in 0..CHUNK_WINDOW {
+                            let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
+                            if count == 0 {
+                                break;
+                            }
+                            let chunk = &buffer[..count];
+                            checksum::update(&mut hasher, chunk);
+                            let mut payload = Vec::with_capacity(12 + count);
+                            payload.extend((index as u32).to_be_bytes());
+                            payload.extend(sequence.to_be_bytes());
+                            payload.extend_from_slice(chunk);
+                            window.push((sequence, payload, count));
+                            sequence += 1;
+                        }
+                        if window.is_empty() {
                             break;
                         }
-                        let chunk = &buffer[..count];
-                        checksum::update(&mut hasher, chunk);
-                        self.send_chunk(batch_id, index, sequence, chunk, &rx)?;
-                        sent += count as u64;
-                        self.events
-                            .send(Event::BatchProgress(
-                                batch_id,
-                                Direction::Sending,
-                                index,
-                                entry.name.clone(),
-                                sent,
-                                entry.size,
-                            ))
-                            .ok();
-                        sequence += 1;
+                        for (_, payload, _) in &window {
+                            self.send(Kind::Data, batch_id, payload.clone())?;
+                        }
+                        let mut acknowledged = HashSet::new();
+                        let mut attempts = 1;
+                        while acknowledged.len() < window.len() {
+                            let deadline = std::time::Instant::now() + ACK_TIMEOUT;
+                            while acknowledged.len() < window.len() {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                match rx.recv_timeout(remaining) {
+                                    Ok((Kind::DataAck, ack)) if ack.len() == 12 => {
+                                        let ack_index = u32::from_be_bytes(ack[..4].try_into().unwrap()) as usize;
+                                        let ack_sequence = u64::from_be_bytes(ack[4..12].try_into().unwrap());
+                                        if ack_index == index && window.iter().any(|item| item.0 == ack_sequence) { acknowledged.insert(ack_sequence); }
+                                    }
+                                    Ok((Kind::DataNack, nack)) if nack.len() == 12 => {
+                                        let nack_index = u32::from_be_bytes(nack[..4].try_into().unwrap()) as usize;
+                                        let expected = u64::from_be_bytes(nack[4..12].try_into().unwrap());
+                                        if nack_index != index { return Err("Receiver requested a chunk outside the current window".into()); }
+                                        if let Some((_, payload, _)) = window.iter().find(|item| item.0 == expected) { self.send(Kind::Data, batch_id, payload.clone())?; }
+                                    }
+                                    Ok((Kind::Reject, payload)) => return Err(reply_error("Receiver rejected data", &payload)),
+                                    Ok(_) => return Err("Unexpected response while waiting for data acknowledgement".into()),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Connection closed before data acknowledgement".into()),
+                                }
+                            }
+                            if acknowledged.len() == window.len() {
+                                break;
+                            }
+                            if attempts >= MAX_CHUNK_ATTEMPTS {
+                                return Err("No acknowledgement for data window".into());
+                            }
+                            for (seq, payload, _) in &window {
+                                if !acknowledged.contains(seq) {
+                                    self.send(Kind::Data, batch_id, payload.clone())?;
+                                }
+                            }
+                            attempts += 1;
+                        }
+                        for (_, _, count) in window {
+                            sent += count as u64;
+                            self.events
+                                .send(Event::BatchProgress(
+                                    batch_id,
+                                    Direction::Sending,
+                                    index,
+                                    entry.name.clone(),
+                                    sent,
+                                    entry.size,
+                                ))
+                                .ok();
+                        }
                     }
                     if sent != entry.size || checksum::finish(hasher) != entry.hash {
                         return Err(format!("Source changed during transfer: {}", entry.name));
