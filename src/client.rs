@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+// 字符串统一用大端序 u32 字节长度前缀，路径内容按 UTF-8 编码。
 fn putstr(v: &mut Vec<u8>, s: &str) {
     v.extend((s.len() as u32).to_be_bytes());
     v.extend(s.as_bytes())
@@ -27,10 +28,12 @@ fn getstr(c: &mut &[u8]) -> Result<String, String> {
     String::from_utf8(s.to_vec()).map_err(|e| e.to_string())
 }
 
+// 不显示等待提示的连接握手封装，供调用方复用。
 pub fn connect(addr: SocketAddrV4, code: &str) -> Result<TcpStream, String> {
     connect_with_approval(addr, code, || {})
 }
 
+// 发 Hello 并等待接收端确认；等待回调仅用于 CLI 提示。
 pub fn connect_with_approval(
     addr: SocketAddrV4,
     code: &str,
@@ -52,18 +55,21 @@ pub fn send_batch(s: &mut TcpStream, paths: &[std::path::PathBuf]) -> Result<(),
     send_batch_with_progress(s, paths, |_| {}, || {})
 }
 
+// 单次发送过程向 CLI 暴露的进度事件。
 pub enum TransferProgress {
     Started(Vec<(String, u64)>),
     Advanced { index: usize, bytes: u64 },
     Completed { index: usize },
 }
 
+// 单次模式按“清单确认 -> 文件数据 -> End/Result”顺序传输。
 pub fn send_batch_with_progress(
     s: &mut TcpStream,
     paths: &[std::path::PathBuf],
     mut progress: impl FnMut(TransferProgress),
     awaiting_result: impl FnOnce(),
 ) -> Result<(), String> {
+    // 先收集条目以便发送完整清单和摘要；此处文件内容会进入内存。
     let entries = reader::collect(paths)?;
     progress(TransferProgress::Started(
         entries
@@ -88,6 +94,7 @@ pub fn send_batch_with_progress(
     if f.kind != Kind::Accept {
         return Err("Receiver rejected transfer".into());
     }
+    // 通过清单确认后，才开始逐文件发送数据。
     for (n, (name, data)) in entries.iter().enumerate() {
         let mut p = Vec::new();
         putstr(&mut p, name);
@@ -107,6 +114,7 @@ pub fn send_batch_with_progress(
         })?;
         progress(TransferProgress::Completed { index: n });
     }
+    // End 表示数据已全部发出；最终成功以接收端校验后的 Result 为准。
     tcp::send(s, Kind::End, 0, vec![])?;
     awaiting_result();
     let f = tcp::recv(s)?;
@@ -147,6 +155,7 @@ pub fn reject_request(s: &mut TcpStream) -> Result<(), String> {
     tcp::send(s, Kind::Reject, 0, b"Request rejected".to_vec())
 }
 
+// 单次接收端：接收清单，批准后接收数据、校验并写入磁盘。
 pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
     tcp::send(&mut s, Kind::HelloAck, 0, vec![1, 0])?;
     loop {
@@ -158,14 +167,17 @@ pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
         if f.kind != Kind::Begin {
             return Err("Expected transfer begin".into());
         }
+        // Begin 负载只包含清单项数量，随后按数量读取 Entry。
         let count =
             u32::from_be_bytes(f.payload[..4].try_into().map_err(|_| "Bad manifest")?) as usize;
+        // 暂存清单，收到全部 Entry 后再允许发送端开始传数据。
         let mut list = Vec::new();
         for _ in 0..count {
             let f = tcp::recv(&mut s)?;
             if f.kind != Kind::Entry {
                 return Err("Expected manifest entry".into());
             }
+            // Entry 按长度前缀解出路径，再读取固定长度的大小和 SHA-256。
             let mut c = f.payload.as_slice();
             let name = getstr(&mut c)?;
             let size = u64::from_be_bytes(c[..8].try_into().map_err(|_| "Bad size")?) as usize;
@@ -181,6 +193,7 @@ pub fn accept_request(mut s: TcpStream) -> Result<(), String> {
             if got != name || c.len() != size {
                 return Err("File data mismatch".into());
             }
+            // 校验内容摘要后才落盘，避免把不完整或损坏的数据当作成功文件。
             if checksum::digest(c) != hash {
                 return Err("Checksum mismatch".into());
             }
@@ -199,6 +212,7 @@ pub fn serve_connection(mut s: TcpStream, _code: String) -> Result<(), String> {
     accept_request(s)
 }
 
+// 在所有本机 IPv4 网卡上监听，供远端连接。
 pub fn bind_listener(port: u16) -> Result<TcpListener, String> {
     bind_listener_at(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port))
 }
@@ -237,6 +251,7 @@ mod tests {
         assert_eq!(listener.local_addr().unwrap().port(), port);
         assert!(bind_listener(port).is_err());
     }
+
     #[test]
     fn local_file_transfer_completes_over_ephemeral_client_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

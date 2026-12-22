@@ -10,10 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+// CLI 默认网络参数和终端进度显示窗口大小。
 const PORT: u16 = 8090;
 const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const VISIBLE_FILES: usize = 5;
 
+// 两种模式分别对应一次性发送和可交互的长期会话。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
     #[value(alias = "instant")]
@@ -21,6 +23,7 @@ enum Mode {
     Continuous,
 }
 
+// clap 根据该结构自动生成命令行参数解析器。
 #[derive(Parser)]
 #[command(name = "ufx", version)]
 struct Args {
@@ -38,6 +41,7 @@ struct Args {
     port: Option<u16>,
 }
 
+// 解析参数并分派到发送、接收或持续模式入口。
 pub fn run() -> Result<(), String> {
     let a = Args::parse();
     let code = a.name.unwrap_or_else(generate_code);
@@ -58,6 +62,7 @@ pub fn run() -> Result<(), String> {
     }
 }
 
+// 单次发送的同步主流程，直到接收端校验完成后才退出。
 fn instant(addr: SocketAddrV4, code: String, paths: Vec<PathBuf>) -> Result<(), String> {
     if paths.is_empty() {
         return Err("--files is required".into());
@@ -85,6 +90,7 @@ fn instant(addr: SocketAddrV4, code: String, paths: Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
+// 保存单次模式的文件进度，并负责终端重绘节流。
 struct BatchProgress {
     files: Vec<FileProgress>,
     current: usize,
@@ -112,8 +118,10 @@ impl BatchProgress {
         }
     }
 
+    // 将传输层事件合并到界面状态；非终端只输出文件完成信息。
     fn update(&mut self, event: crate::client::TransferProgress) {
         use crate::client::TransferProgress;
+        // 收到事件后集中更新界面，网络线程无需直接打印。
         match event {
             TransferProgress::Started(files) => {
                 let total: u64 = files.iter().map(|(_, size)| size).sum();
@@ -177,6 +185,7 @@ impl BatchProgress {
         }
     }
 
+    // 终端使用 ANSI 控制码原位重绘进度条。
     fn render(&mut self) {
         self.last_update = Instant::now();
         let visible = self.files.len().min(VISIBLE_FILES);
@@ -278,6 +287,7 @@ fn display_bytes(bytes: f64) -> String {
     }
 }
 
+// 持续模式启动监听、连接会话和事件分发，并保留交互命令循环。
 fn continuous(
     target: Option<SocketAddrV4>,
     code: String,
@@ -330,6 +340,7 @@ fn continuous(
     let sessions =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<Session>>::new()));
     let queue = std::sync::Arc::new(std::sync::Mutex::new(Queue::new(files)));
+    // 单独线程消费会话事件，避免网络线程直接修改命令行界面。
     let rs = sessions.clone();
     let rq = queue.clone();
     let prompt = code.clone();
@@ -455,6 +466,7 @@ fn continuous(
         if words.is_empty() {
             continue;
         }
+        // 命令只修改队列/会话状态，实际网络发送交给 Session 后台任务。
         match words[0].as_str() {
             "connect" if words.len() == 2 => {
                 match parse_target(&words[1]).and_then(|a| crate::client::connect(a, &code)) {
@@ -521,6 +533,7 @@ fn continuous(
         }
     }
 }
+// 单次接收模式逐个处理连接请求，并允许本次运行记住批量决定。
 fn receive(code: String, port: u16) -> Result<(), String> {
     let listener = crate::server::bind_listener(port)?;
     println!("Listening on 0.0.0.0:{port} with transfer code {code}");
@@ -546,6 +559,7 @@ fn receive(code: String, port: u16) -> Result<(), String> {
             }
         };
         println!("Client request with transfer code: {peer}");
+        // ya/na 将当前选择保存下来，后续请求沿用该决定。
         let accept = if let Some(accept) = decision_all {
             accept
         } else {
@@ -595,6 +609,7 @@ fn receive(code: String, port: u16) -> Result<(), String> {
     }
 }
 
+// 拒绝请求后只短暂轮询已排队连接，随后恢复阻塞监听。
 fn take_pending_connection(listener: &TcpListener) -> Option<TcpStream> {
     if listener.set_nonblocking(true).is_err() {
         return None;
@@ -619,6 +634,7 @@ fn take_pending_connection(listener: &TcpListener) -> Option<TcpStream> {
     stream
 }
 
+// 持续模式待发送路径队列；Vec 保序，HashSet 用于快速去重。
 struct Queue {
     paths: Vec<PathBuf>,
     set: HashSet<PathBuf>,
@@ -643,6 +659,7 @@ impl Queue {
         }
         n
     }
+
     fn untrack(&mut self, it: impl Iterator<Item = PathBuf>) -> usize {
         let mut n = 0;
         for p in it {
@@ -653,12 +670,14 @@ impl Queue {
         }
         n
     }
+
     fn clear(&mut self) {
         self.paths.clear();
         self.set.clear()
     }
 }
 
+// 生成 6 位大写字母和数字组成的显示码。
 fn generate_code() -> String {
     let mut r = rand::thread_rng();
     (0..6)
@@ -674,6 +693,7 @@ fn validate_code(s: &str) -> Result<String, String> {
     }
 }
 
+// 只接受 IPv4 地址，可附带端口；省略端口时使用默认值。
 fn parse_target(s: &str) -> Result<SocketAddrV4, String> {
     let (ip, p) = s.rsplit_once(':').map_or((s, None), |(i, p)| (i, Some(p)));
     let ip = Ipv4Addr::from_str(ip).map_err(|_| "Expected IPv4 address[:port]".to_string())?;

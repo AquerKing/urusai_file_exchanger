@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 
+// 全局递增 ID 用于区分本地会话和持续传输批次。
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 const CHUNK: usize = 64 * 1024;
@@ -26,6 +27,7 @@ pub enum Direction {
     Sending,
     Receiving,
 }
+// 会话线程通过通道向 CLI 发布状态，不直接操作交互界面。
 pub enum Event {
     Connected(Arc<Session>),
     Closed(u64),
@@ -36,6 +38,7 @@ pub enum Event {
     Notice(String),
 }
 
+// 一条 TCP 会话的共享状态：读循环独占读流，所有写入经过 Mutex 串行化。
 pub struct Session {
     pub id: u64,
     writer: Mutex<TcpStream>,
@@ -62,6 +65,7 @@ fn getstr(buf: &mut &[u8]) -> Result<String, String> {
     *buf = rest;
     String::from_utf8(text.to_vec()).map_err(|_| "Invalid UTF-8 path".into())
 }
+// 先拦截常见路径穿越形式；落盘时 writer 还会再次检查路径组件。
 fn safe_path(name: &str) -> bool {
     let name = name.trim_end_matches('/');
     !name.is_empty()
@@ -74,7 +78,9 @@ fn safe_path(name: &str) -> bool {
 }
 
 impl Session {
+    // 克隆 TCP 流分离读写方向，并启动持续读取对端帧的线程。
     pub fn start(stream: TcpStream, events: Sender<Event>) -> Result<Arc<Self>, String> {
+        // 克隆句柄用于独立读取；写句柄保存在 Session 并由 Mutex 保护。
         let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
         let session = Arc::new(Self {
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
@@ -91,6 +97,7 @@ impl Session {
                     .events
                     .send(Event::Notice(format!("Connection ended: {error}")));
             }
+            // 读循环退出意味着连接不可继续使用，清理等待回复并关闭双向流。
             s.closed.store(true, Ordering::Release);
             s.reply.lock().unwrap().clear();
             let _ = s.writer.lock().unwrap().shutdown(Shutdown::Both);
@@ -98,12 +105,14 @@ impl Session {
         });
         Ok(session)
     }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
     pub fn is_sending(&self) -> bool {
         self.sending.load(Ordering::Acquire)
     }
+
     fn send(&self, kind: Kind, id: u64, payload: Vec<u8>) -> Result<(), String> {
         if self.is_closed() {
             return Err("Connection is closed".into());
@@ -115,6 +124,7 @@ impl Session {
         let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
         self.closed.store(true, Ordering::Release);
     }
+    // 每个会话同一时刻只允许一个本地发送任务。
     pub fn transfer(self: &Arc<Self>, paths: Vec<PathBuf>) -> Result<(), String> {
         if self.is_closed() {
             return Err("Connection is closed".into());
@@ -131,6 +141,7 @@ impl Session {
         });
         Ok(())
     }
+    // 发送端先提交清单等待 Accept，再发送数据块并等待最终 Result。
     fn send_batch(&self, _batch_id: u64, paths: &[PathBuf]) -> Result<(), String> {
         let entries = reader::collect(paths)?;
         if entries.is_empty() || entries.len() > MAX_ENTRIES {
@@ -140,6 +151,7 @@ impl Session {
             return Err("Unsafe path in queue".into());
         }
         let batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+        // 先按批次 ID 登记回复通道，接收线程才能把 Accept/Result 送回发送任务。
         let (tx, rx) = mpsc::channel();
         self.reply.lock().unwrap().insert(batch_id, tx);
         let result = (|| {
@@ -172,6 +184,7 @@ impl Session {
                 Kind::Accept => {}
                 _ => return Err("Receiver rejected manifest".into()),
             }
+            // 每个 Data 帧带条目序号，接收端可按序号追加到对应文件缓存。
             for (index, (_, bytes)) in entries.iter().enumerate() {
                 for (part, chunk) in bytes.chunks(CHUNK).enumerate() {
                     let mut payload = Vec::with_capacity(4 + chunk.len());
@@ -205,9 +218,11 @@ impl Session {
         self.reply.lock().unwrap().remove(&batch_id);
         result
     }
+    // 会话接收循环同时处理对端数据和本地发送任务所等待的回复。
     fn read_loop(&self, stream: &mut TcpStream) -> Result<(), String> {
         let mut incoming: Option<Incoming> = None;
         loop {
+            // 一个循环迭代处理一帧；响应帧交给发送任务，数据帧推进入站状态。
             let frame = tcp::recv(stream)?;
             match frame.kind {
                 Kind::Accept | Kind::Result | Kind::Reject => {
@@ -292,12 +307,14 @@ impl Session {
     }
 }
 
+// 一个清单项及其接收缓存；当前持续模式仍将完整文件暂存在内存。
 struct Received {
     name: String,
     size: u64,
     hash: [u8; 32],
     bytes: Vec<u8>,
 }
+// 单个入站批次的状态，按顺序验证 Entry 并按序号归集 Data。
 struct Incoming {
     id: u64,
     count: usize,
@@ -314,6 +331,7 @@ impl Incoming {
         }
     }
     fn entry(&mut self, f: &Frame) -> Result<(), String> {
+        // 清单必须属于当前批次且按连续序号到达，避免条目错配。
         if self.entries.len() >= self.count || f.id != self.id || f.payload.len() < 4 {
             return Err("Invalid manifest index".into());
         }
@@ -326,6 +344,7 @@ impl Incoming {
         if !safe_path(&name) || !self.names.insert(name.clone()) || p.len() != 40 {
             return Err("Invalid manifest entry".into());
         }
+        // 固定字段依次是大小和 32 字节摘要，剩余字节必须恰好用完。
         let size = u64::from_be_bytes(p[..8].try_into().unwrap());
         if name.ends_with('/') && size != 0 {
             return Err("Directory has file data".into());
@@ -339,12 +358,14 @@ impl Incoming {
         });
         Ok(())
     }
+
     fn data(&mut self, f: &Frame) -> Result<(usize, u64), String> {
         if self.entries.len() != self.count || f.id != self.id || f.payload.len() < 5 {
             return Err("Invalid file chunk".into());
         }
         let index = u32::from_be_bytes(f.payload[..4].try_into().unwrap()) as usize;
         let entry = self.entries.get_mut(index).ok_or("Invalid file index")?;
+        // 前 4 字节是条目序号，余下部分才是文件数据。
         let chunk = &f.payload[4..];
         if entry.name.ends_with('/') {
             return Err("Invalid file chunk length".into());
@@ -352,6 +373,7 @@ impl Incoming {
         entry.bytes.extend_from_slice(chunk);
         Ok((index, entry.bytes.len() as u64))
     }
+    // End 到达后先整体校验每项，再写入接收目录。
     fn finish(self) -> Result<(), String> {
         for entry in &self.entries {
             if entry.bytes.len() as u64 != entry.size
@@ -367,6 +389,7 @@ impl Incoming {
     }
 }
 
+// 完成 Hello 握手后将连接交给持续会话管理。
 pub fn accept(stream: TcpStream, events: Sender<Event>) -> Result<Arc<Session>, String> {
     let mut stream = stream;
     let peer_code = client::read_request(&mut stream)?;

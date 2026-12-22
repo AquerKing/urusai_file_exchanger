@@ -1,7 +1,10 @@
+// 帧的线上字节编解码实现；Frame 本身只保存解析后的逻辑字段。
 pub mod message;
 
+// 限制单帧负载，防止根据不可信长度字段分配过大内存。
 pub const MAX_FRAME: usize = 1024 * 1024;
 
+// 消息编号写入帧头的 Kind 字节，编号属于协议的一部分。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
@@ -18,6 +21,7 @@ pub enum Kind {
     GoodbyeAck = 11,
 }
 
+// 解析网络收到的消息编号；未知编号直接作为协议错误返回。
 impl TryFrom<u8> for Kind {
     type Error = String;
     fn try_from(v: u8) -> Result<Self, String> {
@@ -38,6 +42,7 @@ impl TryFrom<u8> for Kind {
     }
 }
 
+// 内存中的帧表示；固定帧头字段由 message 模块在读写时编码。
 pub struct Frame {
     pub kind: Kind,
     pub id: u64,
