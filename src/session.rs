@@ -411,6 +411,14 @@ impl Incoming {
 pub fn accept(stream: TcpStream, events: Sender<Event>) -> Result<Arc<Session>, String> {
     let mut stream = stream;
     let request = client::read_request(&mut stream)?;
+    accept_request(stream, request, events)
+}
+
+pub fn accept_request(
+    mut stream: TcpStream,
+    request: client::ClientRequest,
+    events: Sender<Event>,
+) -> Result<Arc<Session>, String> {
     if request.mode != client::TransferMode::Continuous {
         client::reject_request_with_reason(&mut stream, "Receiver requires continuous mode")?;
         return Err("Peer uses single-transfer mode".into());

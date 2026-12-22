@@ -403,15 +403,22 @@ fn continuous(
     let (tx, rx) = mpsc::channel();
     let listener = crate::server::bind_listener(port)?;
     let claimed = std::sync::Arc::new(AtomicBool::new(false));
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<(TcpStream, crate::client::ClientRequest)>,
+    ));
+    let approval_prompt = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let claim = claimed.clone();
+    let listener_pending = pending.clone();
+    let listener_approval_prompt = approval_prompt.clone();
     let listener_tx = tx.clone();
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(mut stream) => {
-                    let tx = listener_tx.clone();
                     let reject_tx = listener_tx.clone();
                     let claim = claim.clone();
+                    let listener_pending = listener_pending.clone();
+                    let listener_approval_prompt = listener_approval_prompt.clone();
                     std::thread::spawn(move || {
                         if claim.swap(true, Ordering::AcqRel) {
                             if crate::client::read_request(&mut stream).is_ok() {
@@ -419,9 +426,22 @@ fn continuous(
                             }
                             return;
                         }
-                        match crate::session::accept(stream, tx) {
-                            Ok(session) => {
-                                let _ = reject_tx.send(Event::Connected(session));
+                        match crate::client::read_request(&mut stream) {
+                            Ok(request)
+                                if request.mode == crate::client::TransferMode::Continuous =>
+                            {
+                                let code = request.code.clone();
+                                *listener_pending.lock().unwrap() = Some((stream, request));
+                                let text = format!("Request from {code} [y/N/ya/na]");
+                                *listener_approval_prompt.lock().unwrap() = Some(text.clone());
+                                let _ = reject_tx.send(Event::Notice(text));
+                            }
+                            Ok(_) => {
+                                let _ = crate::client::reject_request_with_reason(
+                                    &mut stream,
+                                    "Receiver requires continuous mode",
+                                );
+                                claim.store(false, Ordering::Release);
                             }
                             Err(e) => {
                                 claim.store(false, Ordering::Release);
@@ -474,8 +494,12 @@ fn continuous(
                     if terminal_output {
                         clear_progress_line();
                     }
-                    println!("{text}");
-                    print!("{prompt}> ");
+                    if text.starts_with("Request from ") {
+                        print!("{text} ");
+                    } else {
+                        println!("{text}");
+                        print!("{prompt}> ");
+                    }
                     let _ = io::stdout().flush();
                 }
                 Event::Started(id, direction, files) => {
@@ -536,7 +560,9 @@ fn continuous(
     });
     if let Some(addr) = target {
         for attempt in 1..=5 {
-            match crate::client::connect_continuous(addr, &code) {
+            match crate::client::connect_continuous_with_approval(addr, &code, || {
+                println!("Waiting for peer approval...")
+            }) {
                 Ok(stream) => {
                     claimed.store(true, Ordering::Release);
                     let s = Session::start(stream, tx.clone())?;
@@ -551,6 +577,8 @@ fn continuous(
         }
     }
     let mut command_line = CommandLine::new(io::stdin().is_terminal());
+    command_line.approval_prompt = Some(approval_prompt.clone());
+    let mut decision_all: Option<bool> = None;
     loop {
         let Some(input) = command_line.read(&code).map_err(|e| e.to_string())? else {
             return Ok(());
@@ -564,10 +592,47 @@ fn continuous(
         }
         // 命令只修改队列/会话状态，实际网络发送交给 Session 后台任务。
         match words[0].as_str() {
+            answer @ ("y" | "n" | "ya" | "na") if words.len() == 1 => {
+                if pending.lock().unwrap().is_some() {
+                    let accept = match answer {
+                        "y" | "ya" => true,
+                        _ => false,
+                    };
+                    if answer == "ya" {
+                        decision_all = Some(true);
+                    } else if answer == "na" {
+                        decision_all = Some(false);
+                    }
+                    let decision = decision_all.unwrap_or(accept);
+                    *approval_prompt.lock().unwrap() = None;
+                    if let Some((stream, request)) = pending.lock().unwrap().take() {
+                        if decision {
+                            match crate::session::accept_request(stream, request, tx.clone()) {
+                                Ok(s) => {
+                                    let _ = tx.send(Event::Connected(s));
+                                }
+                                Err(e) => {
+                                    claimed.store(false, Ordering::Release);
+                                    println!("Connect failed: {e}");
+                                }
+                            }
+                        } else {
+                            let mut stream = stream;
+                            let _ = crate::client::reject_request(&mut stream);
+                            claimed.store(false, Ordering::Release);
+                            println!("Connection rejected");
+                        }
+                    }
+                } else {
+                    println!("No pending connection request");
+                }
+            }
             "connect" if words.len() == 2 => {
-                match parse_target(&words[1])
-                    .and_then(|a| crate::client::connect_continuous(a, &code))
-                {
+                match parse_target(&words[1]).and_then(|a| {
+                    crate::client::connect_continuous_with_approval(a, &code, || {
+                        println!("Waiting for peer approval...")
+                    })
+                }) {
                     Ok(stream) => match Session::start(stream, tx.clone()) {
                         Ok(s) => {
                             let _ = tx.send(Event::Connected(s));
@@ -607,6 +672,15 @@ fn continuous(
                     println!("No connected peer available")
                 }
             }
+            "disconnect" => {
+                let ss = sessions.lock().unwrap();
+                let mut count = 0;
+                for session in ss.iter().filter(|s| !s.is_closed()) {
+                    session.close();
+                    count += 1;
+                }
+                println!("Disconnected {count} peer(s)");
+            }
             "status" => {
                 let ss = sessions.lock().unwrap();
                 println!(
@@ -626,7 +700,7 @@ fn continuous(
                 return Ok(());
             }
             _ => println!(
-                "Commands: connect IP[:Port], track PATH..., untrack PATH..., transfer, status, exit"
+                "Commands: connect IP[:Port], track PATH..., untrack PATH..., transfer, disconnect, status, exit"
             ),
         }
     }
@@ -872,6 +946,7 @@ struct CommandLine {
     text: String,
     cursor: usize,
     terminal: bool,
+    approval_prompt: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl CommandLine {
@@ -880,6 +955,7 @@ impl CommandLine {
             text: String::new(),
             cursor: 0,
             terminal,
+            approval_prompt: None,
         }
     }
 
@@ -919,17 +995,32 @@ impl CommandLine {
     }
 
     fn redraw(&self, prompt: &str) {
-        print!(
-            "\r\x1b[2K{prompt}> {}\x1b[{}G",
-            self.text,
-            prompt.chars().count() + 3 + self.text[..self.cursor].chars().count()
-        );
+        let approval = self
+            .approval_prompt
+            .as_ref()
+            .and_then(|state| state.lock().unwrap().clone());
+        let (label, suffix) = approval
+            .as_deref()
+            .map_or((prompt, "> "), |label| (label, " "));
+        let tail = self.text[self.cursor..].chars().count();
+        print!("\r\x1b[2K{label}{suffix}{}", self.text);
+        if tail > 0 {
+            print!("\x1b[{tail}D");
+        }
         let _ = io::stdout().flush();
     }
 
     fn read(&mut self, prompt: &str) -> io::Result<Option<String>> {
         if !self.terminal {
-            print!("{prompt}> ");
+            let approval = self
+                .approval_prompt
+                .as_ref()
+                .and_then(|state| state.lock().unwrap().clone());
+            if let Some(label) = approval {
+                print!("{label} ");
+            } else {
+                print!("{prompt}> ");
+            }
             io::stdout().flush()?;
             let mut input = String::new();
             return if io::stdin().lock().read_line(&mut input)? == 0 {

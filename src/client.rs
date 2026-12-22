@@ -38,6 +38,14 @@ pub fn connect_continuous(addr: SocketAddrV4, code: &str) -> Result<TcpStream, S
     connect_with_mode(addr, code, TransferMode::Continuous, || {})
 }
 
+pub fn connect_continuous_with_approval(
+    addr: SocketAddrV4,
+    code: &str,
+    waiting: impl FnOnce(),
+) -> Result<TcpStream, String> {
+    connect_with_mode(addr, code, TransferMode::Continuous, waiting)
+}
+
 // 发 Hello 并等待接收端确认；等待回调仅用于 CLI 提示。
 pub fn connect_with_approval(
     addr: SocketAddrV4,
