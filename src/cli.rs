@@ -90,6 +90,40 @@ fn instant(addr: SocketAddrV4, code: String, paths: Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
+#[cfg(windows)]
+struct WindowsVtMode {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    original: u32,
+}
+
+#[cfg(windows)]
+impl WindowsVtMode {
+    fn enable() -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
+        };
+        let handle = io::stdout().as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut original = 0;
+        if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { SetConsoleMode(handle, original | ENABLE_VIRTUAL_TERMINAL_PROCESSING) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { handle, original })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsVtMode {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.original);
+        }
+    }
+}
+
 // 保存单次模式的文件进度，并负责终端重绘节流。
 struct BatchProgress {
     files: Vec<FileProgress>,
@@ -97,6 +131,8 @@ struct BatchProgress {
     last_update: Instant,
     terminal: bool,
     active: bool,
+    #[cfg(windows)]
+    _vt_mode: Option<WindowsVtMode>,
 }
 
 struct FileProgress {
@@ -109,12 +145,20 @@ struct FileProgress {
 
 impl BatchProgress {
     fn new() -> Self {
+        #[cfg(windows)]
+        let vt_mode = if io::stdout().is_terminal() {
+            WindowsVtMode::enable().ok()
+        } else {
+            None
+        };
         Self {
             files: Vec::new(),
             current: 0,
             last_update: Instant::now(),
             terminal: io::stdout().is_terminal(),
             active: false,
+            #[cfg(windows)]
+            _vt_mode: vt_mode,
         }
     }
 
@@ -346,6 +390,12 @@ fn continuous(
     port: u16,
 ) -> Result<(), String> {
     use crate::session::{Event, Session};
+    #[cfg(windows)]
+    let _vt_mode = if io::stdout().is_terminal() {
+        WindowsVtMode::enable().ok()
+    } else {
+        None
+    };
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -399,6 +449,7 @@ fn continuous(
     let terminal_output = io::stdout().is_terminal();
     std::thread::spawn(move || {
         let mut progress = std::collections::HashMap::<u64, ContinuousProgress>::new();
+        let mut last_progress_render = std::collections::HashMap::<u64, Instant>::new();
         while let Ok(event) = rx.recv() {
             match event {
                 Event::Connected(s) => rs.lock().unwrap().push(s),
@@ -429,6 +480,7 @@ fn continuous(
                 }
                 Event::Started(id, direction, files) => {
                     progress.insert(id, ContinuousProgress::new(direction, files));
+                    last_progress_render.insert(id, Instant::now());
                     if terminal_output {
                         render_continuous_progress(progress.get(&id).unwrap());
                     }
@@ -440,8 +492,12 @@ fn continuous(
                             file.sent = bytes.min(file.size);
                         }
                         state.current = index;
-                        if terminal_output {
+                        let now = Instant::now();
+                        let last = last_progress_render.entry(id).or_insert(now);
+                        if terminal_output && now.duration_since(*last) >= Duration::from_millis(80)
+                        {
                             render_continuous_progress(state);
+                            *last = now;
                         }
                     }
                 }
@@ -464,6 +520,7 @@ fn continuous(
                         }
                     }
                     progress.remove(&id);
+                    last_progress_render.remove(&id);
                     if terminal_output {
                         clear_progress_line();
                     }
@@ -881,6 +938,8 @@ impl CommandLine {
                 Ok(Some(input))
             };
         }
+        #[cfg(unix)]
+        let _terminal_mode = UnixTerminalMode::raw()?;
         self.text.clear();
         self.cursor = 0;
         self.redraw(prompt);
@@ -996,6 +1055,41 @@ fn read_console_key() -> io::Result<Option<ConsoleKey>> {
 fn read_console_key() -> io::Result<Option<ConsoleKey>> {
     use std::io::Read;
     decode_terminal_key(&mut io::stdin().lock())
+}
+
+#[cfg(unix)]
+struct UnixTerminalMode {
+    fd: std::os::fd::RawFd,
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl UnixTerminalMode {
+    fn raw() -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let stdin = io::stdin();
+        let fd = stdin.as_raw_fd();
+        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let original = unsafe { original.assume_init() };
+        let mut raw = original;
+        unsafe { libc::cfmakeraw(&mut raw) };
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, original })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixTerminalMode {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
 }
 
 #[cfg(not(windows))]
