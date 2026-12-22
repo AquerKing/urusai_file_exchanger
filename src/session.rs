@@ -31,10 +31,10 @@ pub enum Direction {
 pub enum Event {
     Connected(Arc<Session>),
     Closed(u64),
-    Started(Direction, Vec<(String, u64)>),
-    BatchProgress(Direction, usize, String, u64, u64),
-    Completed(Direction, usize),
-    TransferDone(Vec<PathBuf>, Result<(), String>),
+    Started(u64, Direction, Vec<(String, u64)>),
+    BatchProgress(u64, Direction, usize, String, u64, u64),
+    Completed(u64, Direction, usize),
+    TransferDone(u64, Vec<PathBuf>, Result<(), String>),
     Notice(String),
 }
 
@@ -109,7 +109,8 @@ impl Session {
             // 读循环退出意味着连接不可继续使用，清理等待回复并关闭双向流。
             s.closed.store(true, Ordering::Release);
             s.reply.lock().unwrap().clear();
-            let _ = s.writer.lock().unwrap().shutdown(Shutdown::Both);
+            // 半关闭写方向，确保已排队的 GoodbyeAck 发出后对端收到 EOF。
+            let _ = s.writer.lock().unwrap().shutdown(Shutdown::Write);
             let _ = s.events.send(Event::Closed(s.id));
         });
         Ok(session)
@@ -148,12 +149,12 @@ impl Session {
         thread::spawn(move || {
             let result = s.send_batch(batch_id, &paths);
             s.sending.store(false, Ordering::Release);
-            let _ = s.events.send(Event::TransferDone(paths, result));
+            let _ = s.events.send(Event::TransferDone(batch_id, paths, result));
         });
         Ok(())
     }
     // 发送端先提交清单等待 Accept，再发送数据块并等待最终 Result。
-    fn send_batch(&self, _batch_id: u64, paths: &[PathBuf]) -> Result<(), String> {
+    fn send_batch(&self, batch_id: u64, paths: &[PathBuf]) -> Result<(), String> {
         let entries = reader::collect(paths)?;
         if entries.is_empty() || entries.len() > MAX_ENTRIES {
             return Err("Invalid number of entries".into());
@@ -161,13 +162,13 @@ impl Session {
         if entries.iter().any(|(name, _)| !safe_path(name)) {
             return Err("Unsafe path in queue".into());
         }
-        let batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
         // 先按批次 ID 登记回复通道，接收线程才能把 Accept/Result 送回发送任务。
         let (tx, rx) = mpsc::channel();
         self.reply.lock().unwrap().insert(batch_id, tx);
         let result = (|| {
             self.events
                 .send(Event::Started(
+                    batch_id,
                     Direction::Sending,
                     entries
                         .iter()
@@ -206,6 +207,7 @@ impl Session {
                     let sent = ((part + 1) * CHUNK).min(bytes.len()) as u64;
                     self.events
                         .send(Event::BatchProgress(
+                            batch_id,
                             Direction::Sending,
                             index,
                             entries[index].0.clone(),
@@ -215,7 +217,7 @@ impl Session {
                         .ok();
                 }
                 self.events
-                    .send(Event::Completed(Direction::Sending, index))
+                    .send(Event::Completed(batch_id, Direction::Sending, index))
                     .ok();
             }
             self.send(Kind::End, batch_id, vec![])?;
@@ -260,6 +262,7 @@ impl Session {
                     if batch.entries.len() == batch.count {
                         self.events
                             .send(Event::Started(
+                                batch.id,
                                 Direction::Receiving,
                                 batch
                                     .entries
@@ -278,6 +281,7 @@ impl Session {
                     let size = batch.entries[index].size;
                     self.events
                         .send(Event::BatchProgress(
+                            batch.id,
                             Direction::Receiving,
                             index,
                             name,
@@ -287,7 +291,7 @@ impl Session {
                         .ok();
                     if bytes == batch.entries[index].size {
                         self.events
-                            .send(Event::Completed(Direction::Receiving, index))
+                            .send(Event::Completed(batch.id, Direction::Receiving, index))
                             .ok();
                     }
                 }
@@ -310,6 +314,7 @@ impl Session {
                     }
                 }
                 Kind::Goodbye => {
+                    // 先确认对端主动关闭，再让接收线程发布 Closed 事件。
                     self.send(Kind::GoodbyeAck, 0, vec![])?;
                     return Ok(());
                 }
@@ -455,8 +460,8 @@ mod tests {
         client.transfer(vec![source.clone()]).unwrap();
         loop {
             match client_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                Event::TransferDone(_, Ok(())) => break,
-                Event::TransferDone(_, Err(error)) => panic!("transfer failed: {error}"),
+                Event::TransferDone(_, _, Ok(())) => break,
+                Event::TransferDone(_, _, Err(error)) => panic!("transfer failed: {error}"),
                 _ => {}
             }
         }
@@ -506,8 +511,8 @@ mod tests {
                     .recv_timeout(Duration::from_secs(5))
                     .expect("transfer event timeout")
                 {
-                    Event::TransferDone(_, Ok(())) => break,
-                    Event::TransferDone(_, Err(e)) => panic!("transfer failed: {e}"),
+                    Event::TransferDone(_, _, Ok(())) => break,
+                    Event::TransferDone(_, _, Err(e)) => panic!("transfer failed: {e}"),
                     _ => {}
                 }
             }

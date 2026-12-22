@@ -246,6 +246,57 @@ mod progress_tests {
     use super::{BatchProgress, FileProgress, VISIBLE_FILES};
 
     #[test]
+    fn continuous_progress_is_a_single_rewritable_line() {
+        let state = super::ContinuousProgress::new(
+            crate::session::Direction::Sending,
+            vec![("sample.bin".into(), 8)],
+        );
+        let line = super::continuous_progress_line(&state);
+        assert!(line.starts_with("\r\x1b[2K"));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("sample.bin"));
+    }
+
+    #[test]
+    fn command_line_moves_and_edits_utf8_at_character_boundaries() {
+        let mut line = super::CommandLine::new(false);
+        line.insert('你');
+        line.insert('好');
+        line.move_left();
+        line.insert('呀');
+        assert_eq!(line.text, "你呀好");
+        line.delete();
+        assert_eq!(line.text, "你呀");
+        line.move_left();
+        line.backspace();
+        assert_eq!(line.text, "呀");
+        assert_eq!(line.cursor, 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn terminal_key_decoder_handles_home_end_delete_and_utf8() {
+        use std::io::Cursor;
+        let mut input = Cursor::new("\x1b[H\x1b[F\x1b[3~你".as_bytes());
+        assert!(matches!(
+            super::decode_terminal_key(&mut input).unwrap(),
+            Some(super::ConsoleKey::Home)
+        ));
+        assert!(matches!(
+            super::decode_terminal_key(&mut input).unwrap(),
+            Some(super::ConsoleKey::End)
+        ));
+        assert!(matches!(
+            super::decode_terminal_key(&mut input).unwrap(),
+            Some(super::ConsoleKey::Delete)
+        ));
+        assert!(matches!(
+            super::decode_terminal_key(&mut input).unwrap(),
+            Some(super::ConsoleKey::Char('你'))
+        ));
+    }
+
+    #[test]
     fn visible_file_window_tracks_current_file() {
         let mut progress = BatchProgress::new();
         progress.files = (0..8)
@@ -294,7 +345,7 @@ fn continuous(
     files: Vec<PathBuf>,
     port: u16,
 ) -> Result<(), String> {
-    use crate::session::{Direction, Event, Session};
+    use crate::session::{Event, Session};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -340,103 +391,88 @@ fn continuous(
     let sessions =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::sync::Arc<Session>>::new()));
     let queue = std::sync::Arc::new(std::sync::Mutex::new(Queue::new(files)));
-    // 单独线程消费会话事件，避免网络线程直接修改命令行界面。
+    // 事件线程维护各批次状态，并把当前更新写回同一终端行。
     let rs = sessions.clone();
     let rq = queue.clone();
+    let event_claim = claimed.clone();
     let prompt = code.clone();
+    let terminal_output = io::stdout().is_terminal();
     std::thread::spawn(move || {
+        let mut progress = std::collections::HashMap::<u64, ContinuousProgress>::new();
         while let Ok(event) = rx.recv() {
             match event {
-                Event::Connected(s) => {
-                    rs.lock().unwrap().push(s);
-                }
+                Event::Connected(s) => rs.lock().unwrap().push(s),
                 Event::Closed(id) => {
+                    event_claim.store(false, Ordering::Release);
                     let removed = {
                         let mut sessions = rs.lock().unwrap();
-                        let previous_len = sessions.len();
+                        let old_len = sessions.len();
                         sessions.retain(|session| session.id != id);
-                        sessions.len() != previous_len
+                        sessions.len() != old_len
                     };
                     if removed {
-                        print!("\r\x1b[2KPeer disconnected (session {id})\n{prompt}> ");
+                        if terminal_output {
+                            clear_progress_line();
+                        }
+                        println!("Peer disconnected (session {id})");
+                        print!("{prompt}> ");
                         let _ = io::stdout().flush();
                     }
                 }
                 Event::Notice(text) => {
-                    print!("\r\x1b[2K{text}\n{prompt}> ");
-                    let _ = io::stdout().flush();
-                }
-                Event::Started(direction, files) => {
-                    let label = if direction == Direction::Receiving {
-                        "Files receiving..."
-                    } else {
-                        "Files sending..."
-                    };
-                    print!(
-                        "\r\x1b[2K{label}\nFiles: 0/{} | Showing 1-{}\n{prompt}> ",
-                        files.len(),
-                        files.len().min(VISIBLE_FILES)
-                    );
-                    let _ = io::stdout().flush();
-                }
-                Event::BatchProgress(direction, index, name, bytes, size) => {
-                    let sent = bytes.min(size);
-                    let ratio = if size == 0 {
-                        1.0
-                    } else {
-                        sent as f64 / size as f64
-                    };
-                    let filled = ((ratio * 12.0).round() as usize).min(12);
-                    let elapsed = 0.001f64;
-                    let speed = sent as f64 / elapsed;
-                    let short = std::path::Path::new(&name)
-                        .file_name()
-                        .and_then(|part| part.to_str())
-                        .unwrap_or(&name);
-                    let short: String = short.chars().take(10).collect();
-                    let direction = if direction == Direction::Receiving {
-                        "Receiving"
-                    } else {
-                        "Sending"
-                    };
-                    let bar = format!("{}{}", "=".repeat(filled), " ".repeat(12 - filled));
-                    let percent = (ratio * 100.0).round() as usize;
-                    let mut line = String::new();
-                    use std::fmt::Write as _;
-                    let _ = write!(
-                        line,
-                        "{direction} {short:<10} [{bar}] {percent:>3}% {:>9} / {:<9} {:>10}/s",
-                        display_bytes(sent as f64),
-                        display_bytes(size as f64),
-                        display_bytes(speed)
-                    );
-                    let _ = index;
-                    print!("\r\x1b[2K{line}\n");
-                    let _ = io::stdout().flush();
-                }
-                Event::Completed(direction, index) => {
-                    let direction = if direction == Direction::Sending {
-                        "Sending"
-                    } else {
-                        "Receiving"
-                    };
-                    print!(
-                        "\r\x1b[2K{direction} file {} complete\n{prompt}> ",
-                        index + 1
-                    );
-                    let _ = io::stdout().flush();
-                }
-                Event::TransferDone(paths, result) => {
-                    if result.is_ok() {
-                        for p in paths {
-                            rq.lock().unwrap().untrack(std::iter::once(p));
-                        }
-                        print!("\r\x1b[2KTransfer complete\n{prompt}> ");
-                        let _ = io::stdout().flush();
-                    } else if let Err(error) = result {
-                        print!("\r\x1b[2KTransfer failed: {error}; queue retained\n{prompt}> ");
-                        let _ = io::stdout().flush();
+                    if terminal_output {
+                        clear_progress_line();
                     }
+                    println!("{text}");
+                    print!("{prompt}> ");
+                    let _ = io::stdout().flush();
+                }
+                Event::Started(id, direction, files) => {
+                    progress.insert(id, ContinuousProgress::new(direction, files));
+                    if terminal_output {
+                        render_continuous_progress(progress.get(&id).unwrap());
+                    }
+                }
+                Event::BatchProgress(id, direction, index, _name, bytes, _size) => {
+                    if let Some(state) = progress.get_mut(&id) {
+                        state.direction = direction;
+                        if let Some(file) = state.files.get_mut(index) {
+                            file.sent = bytes.min(file.size);
+                        }
+                        state.current = index;
+                        if terminal_output {
+                            render_continuous_progress(state);
+                        }
+                    }
+                }
+                Event::Completed(id, _direction, index) => {
+                    if let Some(state) = progress.get_mut(&id) {
+                        if let Some(file) = state.files.get_mut(index) {
+                            file.sent = file.size;
+                            file.complete = true;
+                        }
+                        state.current = index;
+                        if terminal_output {
+                            render_continuous_progress(state);
+                        }
+                    }
+                }
+                Event::TransferDone(id, paths, result) => {
+                    if result.is_ok() {
+                        for path in paths {
+                            rq.lock().unwrap().untrack(std::iter::once(path));
+                        }
+                    }
+                    progress.remove(&id);
+                    if terminal_output {
+                        clear_progress_line();
+                    }
+                    match result {
+                        Ok(()) => println!("Transfer complete"),
+                        Err(error) => println!("Transfer failed: {error}; queue retained"),
+                    }
+                    print!("{prompt}> ");
+                    let _ = io::stdout().flush();
                 }
             }
         }
@@ -457,19 +493,11 @@ fn continuous(
             }
         }
     }
-    let stdin = io::stdin();
+    let mut command_line = CommandLine::new(io::stdin().is_terminal());
     loop {
-        print!("{code}> ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut input = String::new();
-        if stdin
-            .lock()
-            .read_line(&mut input)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
+        let Some(input) = command_line.read(&code).map_err(|e| e.to_string())? else {
             return Ok(());
-        }
+        };
         let Some(words) = shlex::split(input.trim()) else {
             println!("Invalid quoting");
             continue;
@@ -697,6 +725,339 @@ impl Queue {
         self.paths.clear();
         self.set.clear()
     }
+}
+
+struct ContinuousFileProgress {
+    name: String,
+    size: u64,
+    sent: u64,
+    complete: bool,
+}
+
+struct ContinuousProgress {
+    direction: crate::session::Direction,
+    files: Vec<ContinuousFileProgress>,
+    current: usize,
+}
+
+impl ContinuousProgress {
+    fn new(direction: crate::session::Direction, files: Vec<(String, u64)>) -> Self {
+        Self {
+            direction,
+            files: files
+                .into_iter()
+                .map(|(name, size)| ContinuousFileProgress {
+                    name,
+                    size,
+                    sent: 0,
+                    complete: size == 0,
+                })
+                .collect(),
+            current: 0,
+        }
+    }
+}
+
+fn clear_progress_line() {
+    print!("\r\x1b[2K");
+    let _ = io::stdout().flush();
+}
+
+fn continuous_progress_line(state: &ContinuousProgress) -> String {
+    let completed = state.files.iter().filter(|file| file.complete).count();
+    let file = state.files.get(state.current);
+    let label = if state.direction == crate::session::Direction::Receiving {
+        "Receiving"
+    } else {
+        "Sending"
+    };
+    let mut line = format!("\r\x1b[2K{label} {completed}/{}", state.files.len());
+    if let Some(file) = file {
+        let sent = file.sent.min(file.size);
+        let ratio = if file.size == 0 {
+            f64::from(file.complete)
+        } else {
+            sent as f64 / file.size as f64
+        };
+        let filled = ((ratio * 16.0).round() as usize).min(16);
+        let name = std::path::Path::new(&file.name)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or(&file.name);
+        let name: String = name
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(18)
+            .collect();
+        use std::fmt::Write as _;
+        let _ = write!(
+            line,
+            " | {} [{:<18}] [{}{}] {:>3}% {:>9}/{:<9}",
+            state.current + 1,
+            name,
+            "=".repeat(filled),
+            " ".repeat(16 - filled),
+            (ratio * 100.0).round() as usize,
+            display_bytes(sent as f64),
+            display_bytes(file.size as f64)
+        );
+    }
+    line
+}
+
+fn render_continuous_progress(state: &ContinuousProgress) {
+    print!("{}", continuous_progress_line(state));
+    let _ = io::stdout().flush();
+}
+
+// 持续模式终端输入缓冲区，支持基本光标移动和字符插入。
+struct CommandLine {
+    text: String,
+    cursor: usize,
+    terminal: bool,
+}
+
+impl CommandLine {
+    fn new(terminal: bool) -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            terminal,
+        }
+    }
+
+    fn insert(&mut self, ch: char) {
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.text[..self.cursor]
+                .char_indices()
+                .last()
+                .map_or(0, |(i, _)| i);
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor += self.text[self.cursor..].chars().next().unwrap().len_utf8();
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            let start = self.text[..self.cursor].char_indices().last().unwrap().0;
+            self.text.drain(start..self.cursor);
+            self.cursor = start;
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.text.len() {
+            let end = self.cursor + self.text[self.cursor..].chars().next().unwrap().len_utf8();
+            self.text.drain(self.cursor..end);
+        }
+    }
+
+    fn redraw(&self, prompt: &str) {
+        print!(
+            "\r\x1b[2K{prompt}> {}\x1b[{}G",
+            self.text,
+            prompt.chars().count() + 3 + self.text[..self.cursor].chars().count()
+        );
+        let _ = io::stdout().flush();
+    }
+
+    fn read(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        if !self.terminal {
+            print!("{prompt}> ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            return if io::stdin().lock().read_line(&mut input)? == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(input))
+            };
+        }
+        self.text.clear();
+        self.cursor = 0;
+        self.redraw(prompt);
+        loop {
+            let Some(key) = read_console_key()? else {
+                return Ok(None);
+            };
+            {
+                match key {
+                    ConsoleKey::Char(ch) => self.insert(ch),
+                    ConsoleKey::Enter => {
+                        println!();
+                        return Ok(Some(std::mem::take(&mut self.text)));
+                    }
+                    ConsoleKey::Eof => return Ok(None),
+                    ConsoleKey::Left => self.move_left(),
+                    ConsoleKey::Right => self.move_right(),
+                    ConsoleKey::Home => self.cursor = 0,
+                    ConsoleKey::End => self.cursor = self.text.len(),
+                    ConsoleKey::Backspace => self.backspace(),
+                    ConsoleKey::Delete => self.delete(),
+                    ConsoleKey::Other => {}
+                }
+                self.redraw(prompt);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConsoleKey {
+    Char(char),
+    Enter,
+    Eof,
+    Left,
+    Right,
+    Home,
+    End,
+    Backspace,
+    Delete,
+    Other,
+}
+
+#[cfg(windows)]
+fn read_console_key() -> io::Result<Option<ConsoleKey>> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct KeyEventRecord {
+        key_down: i32,
+        repeat: u16,
+        virtual_key: u16,
+        scan: u16,
+        unicode: u16,
+        control: u32,
+    }
+    #[repr(C)]
+    union Event {
+        key: KeyEventRecord,
+        padding: [u8; 16],
+    }
+    #[repr(C)]
+    struct InputRecord {
+        kind: u16,
+        event: Event,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReadConsoleInputW(
+            handle: *mut c_void,
+            record: *mut InputRecord,
+            length: u32,
+            read: *mut u32,
+        ) -> i32;
+    }
+    let handle = io::stdin().as_raw_handle() as *mut c_void;
+    loop {
+        let mut record = InputRecord {
+            kind: 0,
+            event: Event { padding: [0; 16] },
+        };
+        let mut count = 0;
+        if unsafe { ReadConsoleInputW(handle, &mut record, 1, &mut count) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 || record.kind != 1 {
+            continue;
+        }
+        let key = unsafe { record.event.key };
+        if key.key_down == 0 {
+            continue;
+        }
+        let mapped = match key.virtual_key {
+            0x0D => ConsoleKey::Enter,
+            0x1A => ConsoleKey::Eof,
+            0x25 => ConsoleKey::Left,
+            0x27 => ConsoleKey::Right,
+            0x24 => ConsoleKey::Home,
+            0x23 => ConsoleKey::End,
+            0x08 => ConsoleKey::Backspace,
+            0x2E => ConsoleKey::Delete,
+            _ if key.unicode != 0 => {
+                ConsoleKey::Char(char::from_u32(key.unicode as u32).unwrap_or('\u{fffd}'))
+            }
+            _ => ConsoleKey::Other,
+        };
+        return Ok(Some(mapped));
+    }
+}
+
+#[cfg(not(windows))]
+fn read_console_key() -> io::Result<Option<ConsoleKey>> {
+    use std::io::Read;
+    decode_terminal_key(&mut io::stdin().lock())
+}
+
+#[cfg(not(windows))]
+fn decode_terminal_key(reader: &mut impl std::io::Read) -> io::Result<Option<ConsoleKey>> {
+    let mut first = [0; 1];
+    if reader.read(&mut first)? == 0 {
+        return Ok(None);
+    }
+    let key = match first[0] {
+        b'\r' | b'\n' => ConsoleKey::Enter,
+        0x04 => ConsoleKey::Eof,
+        0x7f | 0x08 => ConsoleKey::Backspace,
+        0x1b => decode_escape(reader)?,
+        byte if byte.is_ascii() && !byte.is_ascii_control() => ConsoleKey::Char(byte as char),
+        lead => {
+            let width = match lead {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return Ok(Some(ConsoleKey::Other)),
+            };
+            let mut encoded = vec![lead; width];
+            reader.read_exact(&mut encoded[1..])?;
+            match std::str::from_utf8(&encoded)
+                .ok()
+                .and_then(|text| text.chars().next())
+            {
+                Some(ch) => ConsoleKey::Char(ch),
+                None => ConsoleKey::Other,
+            }
+        }
+    };
+    Ok(Some(key))
+}
+
+#[cfg(not(windows))]
+fn decode_escape(reader: &mut impl std::io::Read) -> io::Result<ConsoleKey> {
+    let mut prefix = [0; 1];
+    reader.read_exact(&mut prefix)?;
+    if prefix[0] != b'[' && prefix[0] != b'O' {
+        return Ok(ConsoleKey::Other);
+    }
+    let mut sequence = Vec::new();
+    loop {
+        let mut byte = [0; 1];
+        reader.read_exact(&mut byte)?;
+        sequence.push(byte[0]);
+        if (0x40..=0x7e).contains(&byte[0]) {
+            break;
+        }
+        if sequence.len() > 8 {
+            return Ok(ConsoleKey::Other);
+        }
+    }
+    Ok(match sequence.as_slice() {
+        [b'D'] => ConsoleKey::Left,
+        [b'C'] => ConsoleKey::Right,
+        [b'H'] | [b'1', b'~'] | [b'7', b'~'] => ConsoleKey::Home,
+        [b'F'] | [b'4', b'~'] | [b'8', b'~'] => ConsoleKey::End,
+        [b'3', b'~'] => ConsoleKey::Delete,
+        _ => ConsoleKey::Other,
+    })
 }
 
 // 生成 6 位大写字母和数字组成的显示码。
